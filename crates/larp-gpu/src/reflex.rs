@@ -146,6 +146,10 @@ const NONE: u8 = u8::MAX;
 /// a frame (0: none; `NO_LIMIT` before the first).
 static GIVEN_LIMIT: AtomicU32 = AtomicU32::new(NO_LIMIT);
 const NO_LIMIT: u32 = u32::MAX;
+/// The frames shown to each of the title's that [`GIVEN_LIMIT`] was divided
+/// by (1: none), for [`limiting`] to judge a sleep stale by the title's own
+/// frame.
+static GIVEN_FG_MULT: AtomicU32 = AtomicU32::new(1);
 
 /// `LARP_REFLEX_LIMITER=0` keeps Reflex's own frame limiter off: the
 /// title's frame cap is then kept by the layer's clock (`crate::frame`) alone.
@@ -157,12 +161,43 @@ fn limiter_enabled() -> bool {
 /// The frame limit to give with mode `wanted`: the title's frame cap
 /// (`cap_us`, its frame interval) while the mode is on and the limiter
 /// `enabled`, else none.
-fn limit_for(wanted: u8, enabled: bool, cap_us: u32) -> u32 {
-    if wanted == Mode::Off as u8 || !enabled { 0 } else { cap_us }
+///
+/// Streamline's limit (`sl::ReflexOptions::frameLimitUs`) is of the frames
+/// shown, the generated ones with the title's: with DLSS frame generation
+/// showing `fg_mult` frames to each of the title's, the title's cap is
+/// divided by it (45 fps with 3x: 7407 us, 135 shown a second). Given
+/// undivided, it held the title to a third of its cap. While DLSS-G is
+/// asked for and not yet generating (`dlss_starting`), the multiplier is
+/// not known: no limit then, and the layer's clock paces.
+fn limit_for(wanted: u8, enabled: bool, cap_us: u32, fg_mult: u32, dlss_starting: bool) -> u32 {
+    if wanted == Mode::Off as u8 || !enabled || cap_us == 0 || dlss_starting {
+        0
+    } else {
+        (cap_us / fg_mult.max(1)).max(1)
+    }
 }
 
-fn limit_wanted(wanted: u8) -> u32 {
-    limit_for(wanted, limiter_enabled(), crate::frame::cap_interval_us())
+/// The frames shown to each of the title's that Streamline's frame limit
+/// counts (1 without DLSS frame generation; FSR's runs outside Streamline,
+/// whose limit then counts the title's frames alone), and whether DLSS-G is
+/// asked for through Streamline and generates nothing yet.
+fn fg_now() -> (u32, bool) {
+    if !crate::streamline::active() {
+        return (1, false);
+    }
+    let generated = crate::dlssfg::generated_each();
+    match crate::dlssfg::running() {
+        Some(crate::dlssfg::Generator::Dlss) if generated > 0 => (1 + generated, false),
+        Some(crate::dlssfg::Generator::Fsr) => (1, false),
+        _ => (1, generated == 0 && crate::dlssfg::dlss_wanted()),
+    }
+}
+
+/// The frame limit to give with mode `wanted`, and the multiplier of frame
+/// generation it was divided by.
+fn limit_wanted(wanted: u8) -> (u32, u32) {
+    let (fg_mult, dlss_starting) = fg_now();
+    (limit_for(wanted, limiter_enabled(), crate::frame::cap_interval_us(), fg_mult, dlss_starting), fg_mult)
 }
 
 /// When Reflex's sleep last returned (microseconds since [`epoch`], 0:
@@ -178,24 +213,35 @@ fn now_us() -> u64 {
     epoch().elapsed().as_micros() as u64 + 1
 }
 
-/// Whether Reflex's frame limit `limit_us`, with its last sleep at
-/// `slept_at_us` and the time now `now_us`, paces the title: given, and a
-/// sleep within four frames (at least 100 ms). Without game ticks (a
-/// loading screen) Reflex does not sleep, and the layer's clock paces again.
-fn limiting_at(limit_us: u32, slept_at_us: u64, now_us: u64) -> bool {
+/// Whether Reflex's frame limit `limit_us` (of shown frames, `fg_mult` to
+/// each of the title's), with its last sleep at `slept_at_us` and the time
+/// now `now_us`, paces the title: given, and a sleep within four of the
+/// title's frames (at least 100 ms). Reflex sleeps once a game tick, so
+/// staleness is judged by the title's frame, not the shown one. Without game
+/// ticks (a loading screen) Reflex does not sleep, and the layer's clock
+/// paces again.
+fn limiting_at(limit_us: u32, fg_mult: u32, slept_at_us: u64, now_us: u64) -> bool {
     if limit_us == 0 || limit_us == NO_LIMIT || slept_at_us == 0 {
         return false;
     }
-    let stale_after = (u64::from(limit_us) * 4).max(100_000);
+    let title_frame_us = u64::from(limit_us) * u64::from(fg_mult.max(1));
+    let stale_after = (title_frame_us * 4).max(100_000);
     now_us.saturating_sub(slept_at_us) <= stale_after
 }
 
 /// Whether Reflex's own frame limiter paces the title's frames now: the
-/// driver has the mode on with the title's frame cap as its limit, and its
-/// sleep before the game tick ran lately. `crate::frame` then lets the flip
-/// wait end at once, so the one pacer is Reflex's.
+/// driver has the mode on with the title's frame cap as its limit (divided
+/// by frame generation's multiplier through Streamline), and its sleep
+/// before the game tick ran lately. `crate::frame` then lets the flip wait
+/// end at once, so the one pacer is Reflex's.
 pub(crate) fn limiting() -> bool {
-    ACTIVE.load(Relaxed) && limiting_at(GIVEN_LIMIT.load(Relaxed), SLEPT_AT_US.load(Relaxed), now_us())
+    ACTIVE.load(Relaxed)
+        && limiting_at(
+            GIVEN_LIMIT.load(Relaxed),
+            GIVEN_FG_MULT.load(Relaxed),
+            SLEPT_AT_US.load(Relaxed),
+            now_us(),
+        )
 }
 
 /// Asks for `mode`, from any thread at any time.
@@ -270,9 +316,9 @@ fn wanted_now() -> u8 {
 /// to the driver first.
 fn api() -> Option<Backend> {
     let wanted = wanted_now();
-    let limit = limit_wanted(wanted);
+    let (limit, fg_mult) = limit_wanted(wanted);
     if GIVEN.load(Relaxed) != wanted || GIVEN_LIMIT.load(Relaxed) != limit {
-        give(wanted, limit);
+        give(wanted, limit, fg_mult);
     }
     if !ACTIVE.load(Relaxed) {
         return None;
@@ -293,7 +339,7 @@ pub(crate) fn presenting_frame() -> u64 {
 
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
-fn give(wanted: u8, limit: u32) {
+fn give(wanted: u8, limit: u32, fg_mult: u32) {
     static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
     if GIVEN.load(Relaxed) == wanted && GIVEN_LIMIT.load(Relaxed) == limit {
@@ -304,19 +350,31 @@ fn give(wanted: u8, limit: u32) {
         // Through Streamline, whose markers DLSS-G needs whatever the mode:
         // they are given with the mode off too.
         let given = crate::streamline::reflex_mode_limited(u32::from(wanted), limit);
-        if given {
+        let mode = [Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))];
+        if !given {
+            tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
+        } else if fg_mult > 1 && limit != 0 {
             tracing::info!(
-                mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
+                ?mode,
+                frame_limit_us = limit,
+                fg_mult,
+                title_frame_limit_us = u64::from(limit) * u64::from(fg_mult),
+                "Reflex: through Streamline; the update thread sleeps before each game tick as it says (with a \
+                 frame limit, Reflex's sleep is the title's one pacer; the limit counts shown frames, so the \
+                 title's cap is divided by DLSS frame generation's {fg_mult}x)"
+            );
+        } else {
+            tracing::info!(
+                ?mode,
                 frame_limit_us = limit,
                 "Reflex: through Streamline; the update thread sleeps before each game tick as it says (with a \
                  frame limit, Reflex's sleep is the title's one pacer)"
             );
-        } else {
-            tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
         }
         ACTIVE.store(given, Relaxed);
         // What was asked, given or not (`limiting` asks ACTIVE too): a
         // refusal is not asked again at every call.
+        GIVEN_FG_MULT.store(fg_mult.max(1), Relaxed);
         GIVEN_LIMIT.store(limit, Relaxed);
         GIVEN.store(wanted, Relaxed);
         return;
@@ -363,6 +421,8 @@ fn give(wanted: u8, limit: u32) {
         }
     };
     ACTIVE.store(active, Relaxed);
+    // NVAPI's limit is of the title's frames: nothing divided it.
+    GIVEN_FG_MULT.store(1, Relaxed);
     GIVEN_LIMIT.store(limit, Relaxed);
     GIVEN.store(wanted, Relaxed);
 }
@@ -630,27 +690,91 @@ mod tests {
     #[test]
     fn the_frame_cap_is_given_as_reflex_limit_only_with_the_mode_on() {
         let cap = 33_333;
-        assert_eq!(limit_for(Mode::On as u8, true, cap), cap);
-        assert_eq!(limit_for(Mode::Boost as u8, true, cap), cap);
-        assert_eq!(limit_for(Mode::Off as u8, true, cap), 0);
+        assert_eq!(limit_for(Mode::On as u8, true, cap, 1, false), cap);
+        assert_eq!(limit_for(Mode::Boost as u8, true, cap, 1, false), cap);
+        assert_eq!(limit_for(Mode::Off as u8, true, cap, 1, false), 0);
         // LARP_REFLEX_LIMITER=0.
-        assert_eq!(limit_for(Mode::On as u8, false, cap), 0);
+        assert_eq!(limit_for(Mode::On as u8, false, cap, 1, false), 0);
         // No cap set yet.
-        assert_eq!(limit_for(Mode::On as u8, true, 0), 0);
+        assert_eq!(limit_for(Mode::On as u8, true, 0, 1, false), 0);
+    }
+
+    #[test]
+    fn no_limit_with_the_mode_off_the_limiter_off_or_no_cap_whatever_frame_generation() {
+        for fg_mult in [1, 2, 3, 4] {
+            for starting in [false, true] {
+                assert_eq!(limit_for(Mode::Off as u8, true, 22_222, fg_mult, starting), 0);
+                assert_eq!(limit_for(Mode::On as u8, false, 22_222, fg_mult, starting), 0);
+                assert_eq!(limit_for(Mode::Boost as u8, false, 22_222, fg_mult, starting), 0);
+                assert_eq!(limit_for(Mode::On as u8, true, 0, fg_mult, starting), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn without_dlss_frame_generation_the_cap_is_given_whole() {
+        // No frame generation, or FSR's (outside Streamline): a multiplier
+        // of 1. A multiplier of 0 is taken as 1.
+        for cap in [16_667, 22_222, 33_333] {
+            assert_eq!(limit_for(Mode::On as u8, true, cap, 1, false), cap);
+            assert_eq!(limit_for(Mode::Boost as u8, true, cap, 1, false), cap);
+            assert_eq!(limit_for(Mode::On as u8, true, cap, 0, false), cap);
+        }
+    }
+
+    #[test]
+    fn with_dlss_frame_generation_the_cap_is_divided_by_the_frames_shown() {
+        // 2x: 45 fps of the title, 90 shown.
+        assert_eq!(limit_for(Mode::On as u8, true, 22_222, 2, false), 11_111);
+        assert_eq!(limit_for(Mode::On as u8, true, 16_667, 2, false), 8_333);
+        // 3x: 45 fps of the title, 135 shown; 60 fps, 180 shown.
+        assert_eq!(limit_for(Mode::On as u8, true, 22_222, 3, false), 7_407);
+        assert_eq!(limit_for(Mode::On as u8, true, 16_667, 3, false), 5_555);
+        assert_eq!(limit_for(Mode::Boost as u8, true, 16_667, 3, false), 5_555);
+        // 4x: 45 fps of the title, 180 shown; 60 fps, 240 shown.
+        assert_eq!(limit_for(Mode::On as u8, true, 22_222, 4, false), 5_555);
+        assert_eq!(limit_for(Mode::On as u8, true, 16_667, 4, false), 4_166);
+        // A cap too small to divide is still a limit.
+        assert_eq!(limit_for(Mode::On as u8, true, 2, 4, false), 1);
+    }
+
+    #[test]
+    fn while_dlss_frame_generation_starts_no_undivided_limit_is_given() {
+        for mode in [Mode::On, Mode::Boost] {
+            for cap in [16_667, 22_222, 33_333] {
+                assert_eq!(limit_for(mode as u8, true, cap, 1, true), 0);
+            }
+        }
     }
 
     #[test]
     fn reflex_paces_only_while_it_sleeps() {
         let limit = 16_667;
-        assert!(limiting_at(limit, 1_000, 1_000 + 16_667));
-        assert!(limiting_at(limit, 1_000, 1_000 + 100_000));
+        assert!(limiting_at(limit, 1, 1_000, 1_000 + 16_667));
+        assert!(limiting_at(limit, 1, 1_000, 1_000 + 100_000));
         // No sleep for a while (a loading screen): the clock paces again.
-        assert!(!limiting_at(limit, 1_000, 1_000 + 100_001));
+        assert!(!limiting_at(limit, 1, 1_000, 1_000 + 100_001));
         // Never slept, no limit given, or none yet.
-        assert!(!limiting_at(limit, 0, 5));
-        assert!(!limiting_at(0, 1_000, 1_001));
-        assert!(!limiting_at(NO_LIMIT, 1_000, 1_001));
+        assert!(!limiting_at(limit, 1, 0, 5));
+        assert!(!limiting_at(0, 1, 1_000, 1_001));
+        assert!(!limiting_at(NO_LIMIT, 1, 1_000, 1_001));
+        assert!(!limiting_at(0, 3, 1_000, 1_001));
+        assert!(!limiting_at(NO_LIMIT, 3, 1_000, 1_001));
         // At 20 fps four frames are 200 ms.
-        assert!(limiting_at(50_000, 1_000, 1_000 + 200_000));
+        assert!(limiting_at(50_000, 1, 1_000, 1_000 + 200_000));
+    }
+
+    #[test]
+    fn a_divided_limit_is_judged_stale_by_the_titles_frame() {
+        // 60 fps of the title with 3x: a limit of 5555 us; still at least
+        // 100 ms.
+        assert!(limiting_at(5_555, 3, 1_000, 1_000 + 100_000));
+        assert!(!limiting_at(5_555, 3, 1_000, 1_000 + 100_001));
+        // 15 fps of the title with 4x: a limit of 16666 us, the title's frame
+        // 66.7 ms, four of them 266.6 ms (not 100 ms).
+        assert!(limiting_at(16_666, 4, 1_000, 1_000 + 266_000));
+        assert!(!limiting_at(16_666, 4, 1_000, 1_000 + 266_665));
+        // A multiplier of 0 is taken as 1.
+        assert!(limiting_at(50_000, 0, 1_000, 1_000 + 200_000));
     }
 }
