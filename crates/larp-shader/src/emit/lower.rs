@@ -1064,6 +1064,9 @@ struct Lower<'a> {
     constants: HashMap<(usize, Site, u8), (V, V)>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
+    /// Every block made for an edge from one IR block to another (both of a branch whose
+    /// ways lead to the same block), for the joins of [`Self::xp`].
+    edge_blocks: HashMap<(usize, usize), Vec<usize>>,
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
@@ -1134,6 +1137,22 @@ struct Lower<'a> {
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
     wave_base: Option<V>,
+    /// With `exchange` ([`exchange_pingpong`]): the first of four more dwords per console
+    /// wave, two pairs the exchanges take in turn, so that each needs one group barrier
+    /// ([`Self::exchange_halves`]).
+    pingpong: Option<u32>,
+    /// The first of this thread's console wave's four (made in the entry block).
+    pp_pair: Option<V>,
+    /// With `pingpong`, while an IR block is lowered: which pair the next exchange takes (an
+    /// i32, 0 or 1), the same in every thread of the group, as every thread makes the same
+    /// exchanges. Each IR block starts with its predecessors' value (a join of them where
+    /// they differ or one is not lowered yet); `None` outside the blocks' lowering, where an
+    /// exchange takes the dwords of `exchange` with its two barriers.
+    xp: Option<V>,
+    /// Per IR block: `xp` at its end.
+    xp_out: Vec<Option<V>>,
+    /// The joins of `xp` to fill: (phi, IR block).
+    xp_phis: Vec<(V, usize)>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
     half_outputs: HashMap<u8, (bool, Option<u8>)>,
@@ -2924,7 +2943,7 @@ pub(super) fn made_on() -> bool {
 
 /// Runs `f` with the lowering of a program taken as the console runs it
 /// ([`super::by_hash::Rule::ConsoleBranches`]): a console wave as two host waves that exchange,
-/// with the rules that keep the exchanges (two group barriers each) to the values that do
+/// with the rules that keep the exchanges (group barriers each) to the values that do
 /// depend on the other half. Those rules are only on here, so every other program is lowered
 /// as before.
 pub(super) fn with_console_branches<R>(f: impl FnOnce() -> R) -> R {
@@ -2981,6 +3000,48 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     let r = f();
     LOCAL_WAVES.set(was);
     r
+}
+
+/// D3D12's group memory for a compute program: 32 KiB, in dwords.
+const MAX_GROUP_DWORDS: u32 = 8192;
+
+/// Whether the two host waves of a console wave exchange through two pairs of dwords taken
+/// in turn, one group barrier an exchange ([`Lower::exchange_halves`]), rather than through
+/// one pair with a barrier before the reads and one after them. On unless
+/// `LARP_EXCHANGE_PINGPONG` is `0`. Part of the translation, so the shader cache keys on it
+/// ([`crate::SWITCHES`]).
+pub(super) fn exchange_pingpong() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_PINGPONG.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_EXCHANGE_PINGPONG").is_none_or(|v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`exchange_pingpong`] as given, whatever the environment.
+    static TEST_PINGPONG: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: of the last lowering run, the group barriers made
+    /// ([`Lower::group_sync`]) and the exchanges made through the pairs taken in turn.
+    static TEST_SYNCS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// For tests: runs `f` with [`exchange_pingpong`] `on`.
+#[cfg(test)]
+pub(super) fn with_exchange_pingpong<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = TEST_PINGPONG.replace(Some(on));
+    let r = f();
+    TEST_PINGPONG.set(was);
+    r
+}
+
+/// For tests: the group barriers and the alternating exchanges of the last lowering run on
+/// this thread.
+#[cfg(test)]
+pub(super) fn test_syncs() -> (u32, u32) {
+    TEST_SYNCS.get()
 }
 
 /// The refusal of a descriptor load that no instruction uses.
@@ -3357,6 +3418,7 @@ impl<'a> Lower<'a> {
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
         let mut gone_slot: Option<u32> = None;
+        let mut pingpong: Option<u32> = None;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -3525,6 +3587,21 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
+            // two host waves that exchange: two more pairs of dwords per console wave, which
+            // the exchanges take in turn, one group barrier each ([`Lower::exchange_halves`]).
+            // The pair of `exchange` stays for the exchanges that cannot take part (and the
+            // lane reads). Not where the group memory would pass what D3D12 allows: the
+            // exchanges then keep their two barriers.
+            if let Some((_, false, _)) = &exchange
+                && !LOCAL_WAVES.get()
+                && exchange_pingpong()
+            {
+                let more = 4 * group.div_ceil(64);
+                if s.lds_dwords + more <= MAX_GROUP_DWORDS {
+                    pingpong = Some(s.lds_dwords);
+                    s.lds_dwords += more;
+                }
+            }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
@@ -3680,6 +3757,7 @@ impl<'a> Lower<'a> {
             shifts: HashMap::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
+            edge_blocks: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -3708,6 +3786,11 @@ impl<'a> Lower<'a> {
             pair: None,
             halves,
             wave_base: None,
+            pingpong,
+            pp_pair: None,
+            xp: None,
+            xp_out: vec![None; p.blocks.len()],
+            xp_phis: Vec::new(),
             flat: None,
             no_barrier,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -4341,6 +4424,8 @@ impl<'a> Lower<'a> {
 
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
+        #[cfg(test)]
+        TEST_SYNCS.set((0, 0));
         self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
@@ -4403,6 +4488,9 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            if self.pingpong.is_some() {
+                self.xp = self.parity_in(b, &preds);
+            }
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
@@ -4479,10 +4567,15 @@ impl<'a> Lower<'a> {
                 }
                 return Err(e);
             }
+            self.xp_out[b] = self.xp;
         }
         if self.split_join_needed {
             return Err(unsupported(0, LANE_MASK));
         }
+        // (an exchange made from here on goes into a block already lowered: through the pair
+        // of `exchange`, with its two barriers)
+        self.xp = None;
+        self.fill_parity()?;
         self.fill_phis()?;
         self.settle_left()?;
         // A join made after the joins were filled would go out with no edge, which the host's
@@ -6370,6 +6463,8 @@ impl<'a> Lower<'a> {
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        #[cfg(test)]
+        TEST_SYNCS.set((TEST_SYNCS.get().0 + 1, TEST_SYNCS.get().1));
     }
 
     /// The IR block whose lowering made DXIL block `block`: the block being lowered, or an
@@ -6403,8 +6498,13 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
-        // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        // the pair of dwords of this thread's console wave: its half's, then both (of the two
+        // taken in turn, the one `xp` names, where it can say)
+        let turn = self.pingpong_pair(at);
+        let pair = match turn {
+            Some((pair, _)) => pair,
+            None => self.exchange_pair(slot),
+        };
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -6419,9 +6519,146 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        match turn {
+            // The next exchange takes the other pair, and the one after it this pair again:
+            // a thread writes these dwords anew only past the next exchange's barrier, which
+            // no thread passes before every thread has met it, each having read them here.
+            Some((_, xp)) => {
+                let next = self.s.m.bin(at, Bin::Xor, xp, one);
+                self.xp = Some(next);
+                #[cfg(test)]
+                TEST_SYNCS.set((TEST_SYNCS.get().0, TEST_SYNCS.get().1 + 1));
+            }
+            // the slots are written again only after every thread read them
+            None => self.group_sync(at),
+        }
         (lo, hi)
+    }
+
+    /// For an exchange at DXIL block `at` ([`Self::exchange_halves`]) through the two pairs
+    /// taken in turn: the first dword of the pair `xp` names, and `xp`. `None` (the pair of
+    /// `exchange`, two barriers) without them; outside the lowering of an IR block; and
+    /// where the toggled `xp` would not hold for the rest of the IR block: an exchange into
+    /// a block other than the one being lowered (a mask exchanged where it was written), or
+    /// from a block that is not the only one of its IR block without its end yet (inside a
+    /// guard, a span or a loop of the lowering, whose join is still to come, where a value
+    /// made does not reach the code after the join).
+    fn pingpong_pair(&mut self, at: usize) -> Option<(V, V)> {
+        let first = self.pingpong?;
+        let xp = self.xp?;
+        if at != self.cur || !self.sole_open() {
+            return None;
+        }
+        let base = match self.pp_pair {
+            Some(v) => v,
+            None => {
+                // (four dwords per console wave, in the entry block)
+                let e = self.s.entry;
+                let thread = self.console_thread();
+                let six = self.s.m.i32(6);
+                let wave = self.s.m.bin(e, Bin::LShr, thread, six);
+                let two = self.s.m.i32(2);
+                let four = self.s.m.bin(e, Bin::Shl, wave, two);
+                let k = self.s.m.i32(first);
+                let v = self.s.m.bin(e, Bin::Add, k, four);
+                self.pp_pair = Some(v);
+                v
+            }
+        };
+        let one = self.s.m.i32(1);
+        let twice = self.s.m.bin(at, Bin::Shl, xp, one);
+        Some((self.s.m.bin(at, Bin::Add, base, twice), xp))
+    }
+
+    /// Whether the DXIL block being lowered (`cur`) is the only block without its end yet
+    /// that the IR block being lowered reaches from its first: every way on from here, to
+    /// the rest of the IR block and its edges, passes it, so a value made here holds there.
+    fn sole_open(&self) -> bool {
+        let Some(start) = self.block.get(self.cur_ir).copied().flatten() else {
+            return false;
+        };
+        let n = self.s.m.block_count();
+        let mut seen = vec![false; n];
+        let mut stack = vec![start];
+        while let Some(x) = stack.pop() {
+            if x >= n || seen[x] {
+                continue;
+            }
+            seen[x] = true;
+            match self.s.m.term(x) {
+                None if x != self.cur => return false,
+                None | Some(Term::Ret) => {}
+                Some(Term::Br(t)) => stack.push(t),
+                Some(Term::CondBr(_, t, f)) => stack.extend([t, f]),
+            }
+        }
+        seen.get(self.cur).copied().unwrap_or(false)
+    }
+
+    /// `xp` where IR block `b` starts (`preds`: its predecessors that are lowered at all):
+    /// 0 at the program's entry; the predecessors' value where all are lowered and agree;
+    /// else a join, filled once every block is lowered ([`Self::fill_parity`]). An entry
+    /// block with predecessors would need a join where none can be: the exchanges then all
+    /// keep their two barriers.
+    fn parity_in(&mut self, b: usize, preds: &[usize]) -> Option<V> {
+        let start = self.block[b]?;
+        if start == self.s.entry {
+            if !preds.is_empty() {
+                self.pingpong = None;
+                return None;
+            }
+            return Some(self.s.m.i32(0));
+        }
+        if preds.is_empty() {
+            // (no way in: no thread runs it)
+            return Some(self.s.m.i32(0));
+        }
+        let known: Option<Vec<V>> = preds
+            .iter()
+            .map(|&q| if self.rpo[q] < self.rpo[b] { self.xp_out[q] } else { None })
+            .collect();
+        if let Some(known) = known
+            && let Some(&v) = known.first()
+            && known.iter().all(|&k| k == v)
+        {
+            return Some(v);
+        }
+        let phi = self.s.m.phi(start, self.s.t.i32);
+        self.xp_phis.push((phi, b));
+        Some(phi)
+    }
+
+    /// The joins of `xp` get their edges: from each predecessor's last block (or the blocks
+    /// splitting its edges), once for each way it branches here, the value at its end.
+    fn fill_parity(&mut self) -> Result<(), Stop> {
+        let p = self.x.p;
+        for (phi, b) in std::mem::take(&mut self.xp_phis) {
+            let Some(start) = self.block[b] else { continue };
+            let mut preds = p.blocks[b].preds.clone();
+            preds.sort_unstable();
+            preds.dedup();
+            let offset = p.blocks[b].offset;
+            let mut incoming = Vec::new();
+            for q in preds {
+                let Some(tail) = self.tail[q] else { continue };
+                let x = self.xp_out[q]
+                    .ok_or_else(|| unsupported(offset, "an exchange's turn not known at an edge"))?;
+                let via = self.edge_blocks.get(&(q, b)).cloned().unwrap_or_else(|| vec![tail]);
+                for d in via {
+                    let to = |t: usize| usize::from(t == start);
+                    let ways = match self.s.m.term(d) {
+                        Some(Term::Br(t)) => to(t),
+                        Some(Term::CondBr(_, t, f)) => to(t) + to(f),
+                        _ => 0,
+                    };
+                    for _ in 0..ways.max(1) {
+                        incoming.push((x, d));
+                    }
+                }
+            }
+            self.s.m.set_phi(phi, incoming);
+        }
+        Ok(())
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -15731,6 +15968,7 @@ impl<'a> Lower<'a> {
         let e = self.s.m.new_block();
         self.s.m.terminate(e, Term::Br(target));
         self.edges.insert((from, to), e);
+        self.edge_blocks.entry((from, to)).or_default().push(e);
         e
     }
 

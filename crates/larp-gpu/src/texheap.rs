@@ -100,6 +100,14 @@ const BLOCK: u64 = 64 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
+/// Below this budget (8 GB-class cards: an 8 GiB card's budget is about
+/// 7.1 GiB) the pools always take [`BLOCK_COMPACT`] blocks, whatever the
+/// headroom at the first texture: that headroom is gone once the title's
+/// targets and streaming fill the card, and a half-empty 128 MiB block
+/// then strands memory the budget no longer has (`LARP_TEX_BLOCK_MB`
+/// still overrides).
+const COMPACT_BELOW: u64 = 10 << 30;
+
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
     if let Some(raw) = override_mb
         && let Ok(mb) = raw.trim().parse::<u64>()
@@ -108,9 +116,8 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         return mb << 20;
     }
     match figures {
-        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
-            BLOCK_STREAMING
-        }
+        Some(f) if f.budget < COMPACT_BELOW => BLOCK_COMPACT,
+        Some(f) if f.target().saturating_sub(f.used) >= 4 << 30 => BLOCK_STREAMING,
         Some(_) => BLOCK_COMPACT,
         None => BLOCK,
     }
@@ -495,10 +502,22 @@ mod tests {
     fn streaming_blocks_require_budget_and_headroom() {
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 8 << 30 });
         let small = card(5 << 30, 0);
-        let roomy = card(7 << 30, 1 << 30);
+        // An 8 GB-class card with room at the first texture: still compact.
+        let eight_gb = card(7 << 30, 1 << 30);
+        let roomy = card(12 << 30, 1 << 30);
         assert_eq!(select_block_size(None, None), BLOCK);
         assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, eight_gb), BLOCK_COMPACT);
+        // RTX 3070 Ti (8 GiB): a budget of about 7.1 GiB, nearly all free.
+        assert_eq!(select_block_size(None, card((71 << 30) / 10, 0)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(None, card((99 << 30) / 10, 0)), BLOCK_COMPACT);
+        // 12 GiB with headroom: streaming blocks.
         assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(12 << 30, 0)), BLOCK_STREAMING);
+        assert_eq!(select_block_size(None, card(10 << 30, 0)), BLOCK_STREAMING);
+        // 12 GiB with too little headroom left: compact.
+        assert_eq!(select_block_size(None, card(12 << 30, 8 << 30)), BLOCK_COMPACT);
+        assert_eq!(select_block_size(Some("128"), eight_gb), BLOCK_STREAMING);
         assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_COMPACT);
         assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);

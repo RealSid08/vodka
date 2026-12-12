@@ -23,12 +23,11 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -125,6 +124,22 @@ fn from_win32(error: &std::io::Error) -> HRESULT {
 
 type Factory = *const Object;
 
+/// The flags DirectStorage files (and their per-worker reopened handles,
+/// [`File::reader`]) are opened with: `FILE_FLAG_SEQUENTIAL_SCAN`, since the
+/// title streams its packages in large chunks in rising offset order
+/// within a batch and the cache manager's larger read-ahead serves the next
+/// chunk; `LARP_DSTORAGE_SEQUENTIAL=0` opens them without it (default
+/// caching).
+fn file_flags() -> u32 {
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN;
+    static FLAGS: OnceLock<u32> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        let off = std::env::var("LARP_DSTORAGE_SEQUENTIAL")
+            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+        if off { 0 } else { FILE_FLAG_SEQUENTIAL_SCAN }
+    })
+}
+
 /// Opens `path` for reading; the file object owns the handle.
 extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
     const GENERIC_READ: u32 = 0x8000_0000;
@@ -140,7 +155,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
         FILE_SHARE_READ,
         std::ptr::null(),
         OPEN_EXISTING,
-        0,
+        file_flags(),
         std::ptr::null_mut(),
     );
     // SAFETY: the title passes a NUL-terminated path.
@@ -302,7 +317,7 @@ impl File {
         use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, ReOpenFile};
         const GENERIC_READ: u32 = 0x8000_0000;
         // SAFETY: `self.file` is an open handle; the reopened handle is owned by us.
-        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, 0) };
+        let handle = unsafe { ReOpenFile(self.file.as_raw_handle(), GENERIC_READ, FILE_SHARE_READ, file_flags()) };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             if !self.no_readers.swap(true, Ordering::Relaxed) {
                 tracing::debug!(error = %std::io::Error::last_os_error(), "dstorage: ReOpenFile failed; using shared handle");
@@ -500,6 +515,75 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+/// The host's physical cores (`GetLogicalProcessorInformationEx` with
+/// `RelationProcessorCore`: one entry per core, SMT siblings included in
+/// its mask); `None` if the host will not say.
+#[cfg(windows)]
+fn physical_cores() -> Option<usize> {
+    use windows_sys::Win32::System::SystemInformation::{GetLogicalProcessorInformationEx, RelationProcessorCore};
+    let mut len = 0u32;
+    // SAFETY: a null buffer with length 0 asks for the size needed.
+    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len) };
+    if len == 0 {
+        return None;
+    }
+    // 8-byte words: the entries hold 8-byte affinity masks.
+    let mut words = vec![0u64; (len as usize).div_ceil(8)];
+    // SAFETY: `words` holds at least `len` bytes, suitably aligned.
+    if unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, words.as_mut_ptr().cast(), &mut len) } == 0 {
+        return None;
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).take(len as usize).collect();
+    count_core_entries(&bytes)
+}
+
+#[cfg(not(windows))]
+fn physical_cores() -> Option<usize> {
+    None
+}
+
+/// Counts the `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` entries of
+/// `RelationProcessorCore` in `bytes` (relationship at 0, entry size at 4);
+/// `None` for a malformed buffer or no cores.
+fn count_core_entries(bytes: &[u8]) -> Option<usize> {
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    let field = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (mut at, mut cores) = (0usize, 0usize);
+    while at + 8 <= bytes.len() {
+        let size = field(at + 4)? as usize;
+        if size < 8 || at + size > bytes.len() {
+            return None;
+        }
+        if field(at)? == RELATION_PROCESSOR_CORE {
+            cores += 1;
+        }
+        at += size;
+    }
+    (cores > 0).then_some(cores)
+}
+
+/// Default decompression workers when `LARP_DSTORAGE_WORKERS` is unset:
+/// the RAM-capped count ([`dstorage_workers_for`]), then
+/// - on a hybrid host (`ecores` background E-cores, at least 4): no more
+///   workers than E-cores;
+/// - on a uniform host (`ecores == 0`): two physical cores left to the
+///   title's threads, between 2 and 8 workers (`physical` cores, or half
+///   the logical processors if the host would not describe its cores).
+///   A 6C/12T host gets 4 workers rather than 12 SMT siblings competing
+///   with the title's own threads.
+fn default_workers(ram_gib: Option<u64>, parallelism: usize, ecores: usize, physical: Option<usize>) -> usize {
+    let base = dstorage_workers_for(ram_gib, parallelism);
+    let workers = if ecores >= 4 {
+        base.min(ecores)
+    } else if ecores == 0 {
+        let physical = physical.filter(|&n| n > 0).unwrap_or_else(|| (parallelism / 2).max(1));
+        base.min(physical.saturating_sub(2).clamp(2, 8))
+    } else {
+        base
+    };
+    workers.max(1)
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -534,8 +618,8 @@ fn scheduler() -> Option<&'static Scheduler> {
             .and_then(|n| n.trim().parse::<usize>().ok())
             .map_or_else(
                 || {
-                    let base = dstorage_workers_for(total_ram_gib(), parallelism);
-                    if ecores >= 4 { base.min(ecores) } else { base }
+                    let physical = if ecores == 0 { physical_cores() } else { None };
+                    default_workers(total_ram_gib(), parallelism, ecores, physical)
                 },
                 |n| n.clamp(1, 64),
             );
@@ -579,26 +663,91 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+/// Title threads blocked on the layer right now: waiting for room in a full
+/// queue ([`queue`]) or for a closing queue's running reads ([`close_lane`]).
+/// While any is, workers run their next reads at normal priority.
+static TITLE_WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts a title thread in [`TITLE_WAITING`] while it lives.
+struct TitleWaits;
+
+impl TitleWaits {
+    fn begin() -> Self {
+        TITLE_WAITING.fetch_add(1, Ordering::Relaxed);
+        TitleWaits
+    }
+}
+
+impl Drop for TitleWaits {
+    fn drop(&mut self) {
+        TITLE_WAITING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether workers stay at `THREAD_PRIORITY_NORMAL` throughout, as they did
+/// before they idled below normal: `LARP_DSTORAGE_PRIORITY=normal`.
+fn workers_always_normal() -> bool {
+    static NORMAL: OnceLock<bool> = OnceLock::new();
+    *NORMAL.get_or_init(|| {
+        std::env::var("LARP_DSTORAGE_PRIORITY")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("normal"))
+    })
+}
+
+/// Whether a worker runs a read of priority `class` (0 low .. 3 real-time,
+/// [`Lane::new`]) at normal priority rather than below normal: high and
+/// real-time queues' reads, and every read while the title is blocked on
+/// the layer ([`TITLE_WAITING`]).
+fn boosted(class: usize, title_waiting: bool) -> bool {
+    class >= 2 || title_waiting
+}
+
+/// A worker's host thread priority, set only when it changes.
+struct WorkerPriority {
+    boosted: Option<bool>,
+}
+
+impl WorkerPriority {
+    fn set(&mut self, boost: bool) {
+        let boost = boost || workers_always_normal();
+        if self.boosted == Some(boost) {
+            return;
+        }
+        self.boosted = Some(boost);
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL,
+            };
+            let priority = if boost { THREAD_PRIORITY_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+            // SAFETY: the pseudo-handle names the current thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+        }
+    }
+}
+
 /// A worker: runs the next read of the most deserving queue.
+///
+/// Workers idle and decode at `THREAD_PRIORITY_BELOW_NORMAL`, under the
+/// title's threads (audio workers stay at HIGHEST / TIME_CRITICAL); a read
+/// from a high or real-time queue, or any read while the title is blocked
+/// waiting on the layer, runs at `THREAD_PRIORITY_NORMAL` so streaming the
+/// title waits on is not starved behind game threads on 6C/12T CPUs (#185).
 fn work(scheduler: &'static Scheduler) {
     crate::modules::placement::bind_background_ecores(true);
-    #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
-        );
-    }
+    let mut priority = WorkerPriority { boosted: None };
+    priority.set(false);
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
+            // Idle: back below normal before sleeping.
+            priority.set(false);
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
+        let class = lanes.lanes.get(&job.lane).map_or(1, |l| l.class);
         drop(lanes);
+        priority.set(boosted(class, TITLE_WAITING.load(Ordering::Relaxed) > 0));
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
         // Release source staging budget before synchronous mip landing so another
@@ -874,6 +1023,7 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
+        let _waiting = TitleWaits::begin();
         lanes = scheduler
             .finished
             .wait(lanes)
@@ -1111,6 +1261,7 @@ fn queue(this: QueueRef, command: Command) {
             scheduler.work.notify_all();
             continue;
         }
+        let _waiting = TitleWaits::begin();
         lanes = scheduler
             .finished
             .wait(lanes)
@@ -1208,7 +1359,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
+                // The worker's reused buffer: `read_into` fills all of it
+                // or fails, and nothing is copied in on failure.
+                let mut data = Scratch::take(&SOURCE_SCRATCH, size);
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
                 Ok(size)
@@ -1278,13 +1431,15 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<Source, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Scratch::take(&PACKED_SCRATCH, request.intermediate_size as usize);
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        // Only the inflated bytes are the source; the rest of the reused
+        // buffer (an earlier request's) is never seen.
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(Source::Scratch(packed));
     }
     Ok(source)
 }
@@ -1420,19 +1575,116 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// What a worker keeps of a scratch buffer between requests: one grown past
+/// this for a huge request is freed afterwards rather than held per worker.
+const SCRATCH_KEEP: usize = 64 << 20;
+/// Scratch buffers grow in steps of this, so requests creeping up in size
+/// do not reallocate each time.
+const SCRATCH_STEP: usize = 64 << 10;
+
+thread_local! {
+    /// A worker's buffer for the bytes read from a file: a compressed
+    /// request's source, or a plain read's bounce copy ([`execute`]).
+    static SOURCE_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    /// A worker's buffer for zlib's output ahead of BCPack ([`unpacked_source`]).
+    static PACKED_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+type ScratchSlot = std::thread::LocalKey<std::cell::Cell<Vec<u8>>>;
+
+/// The first `len` bytes of a thread's reused buffer, taken from its slot
+/// and given back when dropped. Its bytes are whatever an earlier request
+/// left: every user fills what it reads ([`read_into`] all of it or fails,
+/// [`inflate`] its count, then [`Scratch::truncate`]), so no zeroing is
+/// needed per request. (Taken, not borrowed: a nested use would get a
+/// fresh buffer rather than panic.)
+struct Scratch {
+    slot: &'static ScratchSlot,
+    buf: Vec<u8>,
+    len: usize,
+}
+
+impl Scratch {
+    fn take(slot: &'static ScratchSlot, len: usize) -> Self {
+        let buf = grown(slot.take(), len);
+        Scratch { slot, buf, len }
+    }
+
+    /// Keeps only the first `n` bytes (no more than it has).
+    fn truncate(&mut self, n: usize) {
+        self.len = self.len.min(n);
+    }
+}
+
+/// `buf`, or a new zeroed buffer of at least `len` bytes (rounded up to
+/// [`SCRATCH_STEP`]) if it is shorter: the old bytes are not copied.
+fn grown(buf: Vec<u8>, len: usize) -> Vec<u8> {
+    if buf.len() >= len {
+        return buf;
+    }
+    drop(buf);
+    vec![0; len.checked_next_multiple_of(SCRATCH_STEP).unwrap_or(len)]
+}
+
+/// What a slot keeps of `buf` after a request: all of it up to `keep`
+/// bytes, nothing past (a huge request's buffer is freed).
+fn recycled(buf: Vec<u8>, keep: usize) -> Vec<u8> {
+    if buf.capacity() > keep { Vec::new() } else { buf }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let buf = recycled(std::mem::take(&mut self.buf), SCRATCH_KEEP);
+        // (Gone at thread exit: the buffer is just freed.)
+        let _ = self.slot.try_with(|slot| slot.set(buf));
+    }
+}
+
+impl std::ops::Deref for Scratch {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl std::ops::DerefMut for Scratch {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+}
+
+/// A compressed request's source bytes: the title's memory, or a worker's
+/// scratch buffer.
+enum Source {
+    Title(&'static [u8]),
+    Scratch(Scratch),
+}
+
+impl std::ops::Deref for Source {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Source::Title(bytes) => bytes,
+            Source::Scratch(scratch) => scratch,
+        }
+    }
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into the worker's scratch buffer.
+fn read_source(request: &Request) -> Result<Source, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(Source::Title(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Scratch::take(&SOURCE_SCRATCH, size);
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(Source::Scratch(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1587,6 +1839,150 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(None, 12), 8);
         assert_eq!(dstorage_workers_for(Some(32), 4), 4);
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
+    }
+
+    #[test]
+    fn uniform_hosts_leave_two_physical_cores_to_the_title() {
+        // Ryzen 5 5600X (6C/12T), 32 GiB: 4 workers, not 12.
+        assert_eq!(default_workers(Some(31), 12, 0, Some(6)), 4);
+        // ... and the same if the host will not describe its cores (12 / 2).
+        assert_eq!(default_workers(Some(31), 12, 0, None), 4);
+        assert_eq!(default_workers(Some(31), 12, 0, Some(0)), 4);
+        // 8C/16T: 6.
+        assert_eq!(default_workers(Some(31), 16, 0, Some(8)), 6);
+        // Many cores: at most 8.
+        assert_eq!(default_workers(Some(63), 32, 0, Some(16)), 8);
+        assert_eq!(default_workers(Some(128), 64, 0, Some(32)), 8);
+        // Few cores: at least 2 ...
+        assert_eq!(default_workers(Some(31), 4, 0, Some(4)), 2);
+        assert_eq!(default_workers(Some(31), 4, 0, Some(2)), 2);
+        // ... unless there are fewer processors than that.
+        assert_eq!(default_workers(Some(31), 1, 0, Some(1)), 1);
+        // The RAM cap still applies below the core count.
+        assert_eq!(default_workers(Some(15), 32, 0, Some(16)), 4);
+        assert_eq!(default_workers(Some(23), 32, 0, Some(16)), 6);
+    }
+
+    #[test]
+    fn hybrid_hosts_keep_their_e_core_sizing() {
+        // Enough background E-cores: no more workers than E-cores; the
+        // physical core count is not used.
+        assert_eq!(default_workers(Some(31), 20, 8, Some(14)), 8);
+        assert_eq!(default_workers(Some(31), 20, 4, None), 4);
+        assert_eq!(default_workers(Some(15), 20, 8, None), 4);
+        // 1-3 E-cores: the RAM-capped count as before.
+        assert_eq!(default_workers(Some(31), 12, 2, None), 12);
+    }
+
+    /// A `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` header of `relation`
+    /// padded to `size` bytes.
+    fn entry(relation: u32, size: u32) -> Vec<u8> {
+        let mut e = vec![0u8; size.max(8) as usize];
+        e[..4].copy_from_slice(&relation.to_le_bytes());
+        e[4..8].copy_from_slice(&size.to_le_bytes());
+        e
+    }
+
+    #[test]
+    fn core_entries_are_counted_by_their_sizes() {
+        let mut bytes = Vec::new();
+        for _ in 0..6 {
+            bytes.extend(entry(0, 48));
+        }
+        // Another relation (a cache) of another size is skipped.
+        bytes.extend(entry(2, 32));
+        bytes.extend(entry(0, 48));
+        assert_eq!(count_core_entries(&bytes), Some(7));
+        assert_eq!(count_core_entries(&[]), None);
+        assert_eq!(count_core_entries(&entry(2, 32)), None);
+        // Malformed: an entry smaller than its header, or past the end.
+        let mut short = entry(0, 48);
+        short[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(count_core_entries(&short), None);
+        let mut past = entry(0, 48);
+        past.truncate(40);
+        assert_eq!(count_core_entries(&past), None);
+    }
+
+    #[test]
+    fn workers_boost_for_high_priority_reads_and_a_waiting_title() {
+        assert!(!boosted(0, false));
+        assert!(!boosted(1, false));
+        assert!(boosted(2, false));
+        assert!(boosted(3, false));
+        assert!(boosted(0, true));
+        assert!(boosted(1, true));
+        let before = TITLE_WAITING.load(Ordering::Relaxed);
+        {
+            let _waiting = TitleWaits::begin();
+            assert_eq!(TITLE_WAITING.load(Ordering::Relaxed), before + 1);
+        }
+        assert_eq!(TITLE_WAITING.load(Ordering::Relaxed), before);
+    }
+
+    thread_local! {
+        static TEST_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+
+    #[test]
+    fn scratch_buffers_are_reused_without_zeroing() {
+        let first = {
+            let mut s = Scratch::take(&TEST_SCRATCH, 100);
+            assert_eq!(s.len(), 100);
+            s.fill(0xA5);
+            s.as_ptr()
+        };
+        // The same allocation comes back, with what the last user left.
+        {
+            let s = Scratch::take(&TEST_SCRATCH, 50);
+            assert_eq!(s.as_ptr(), first);
+            assert_eq!(s.len(), 50);
+            assert!(s.iter().all(|&b| b == 0xA5));
+        }
+        // Growth is in whole steps: a little more still fits.
+        {
+            let s = Scratch::take(&TEST_SCRATCH, SCRATCH_STEP);
+            assert_eq!(s.as_ptr(), first);
+        }
+        // Past it, a new (zeroed) buffer that then stays.
+        let grown = {
+            let s = Scratch::take(&TEST_SCRATCH, SCRATCH_STEP + 1);
+            assert_eq!(s.len(), SCRATCH_STEP + 1);
+            assert!(s.iter().all(|&b| b == 0));
+            s.as_ptr()
+        };
+        let kept = TEST_SCRATCH.take();
+        assert_eq!(kept.as_ptr(), grown);
+        assert_eq!(kept.len(), 2 * SCRATCH_STEP);
+        TEST_SCRATCH.set(kept);
+        // Truncation only shortens.
+        let mut s = Scratch::take(&TEST_SCRATCH, 100);
+        s.truncate(10);
+        assert_eq!(s.len(), 10);
+        s.truncate(50);
+        assert_eq!(s.len(), 10);
+        // Two at once (source and zlib output) are separate buffers.
+        let other = Scratch::take(&TEST_SCRATCH, 10);
+        assert_ne!(other.as_ptr(), s.as_ptr());
+    }
+
+    #[test]
+    fn huge_scratch_buffers_are_freed_after_use() {
+        assert_eq!(recycled(vec![0; 16], 16).len(), 16);
+        let small = vec![0u8; 8];
+        let at = small.as_ptr();
+        let kept = recycled(small, 16);
+        assert_eq!(kept.as_ptr(), at);
+        assert_eq!(recycled(vec![0; 17], 16).capacity(), 0);
+
+        {
+            let _s = Scratch::take(&TEST_SCRATCH, SCRATCH_KEEP);
+        }
+        assert_eq!(TEST_SCRATCH.take().len(), SCRATCH_KEEP, "a buffer up to the limit is kept");
+        {
+            let _s = Scratch::take(&TEST_SCRATCH, SCRATCH_KEEP + 1);
+        }
+        assert_eq!(TEST_SCRATCH.take().capacity(), 0, "a buffer past the limit is freed");
     }
 
     fn test_lanes(staging: u64) -> Lanes {

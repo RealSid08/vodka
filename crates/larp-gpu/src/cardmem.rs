@@ -122,10 +122,61 @@ impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
     /// of it, at least [`MARGIN_LEAST`].
     /// (LarpCity PR #5691.)
+    ///
+    /// On a card under [`SHARE_UNDER`] the active upscaler / frame
+    /// generation reservation ([`upscaler_reserved`]) comes off it too, so
+    /// streamed textures leave room for what NGX and Streamline allocate.
     pub(crate) fn target(&self) -> u64 {
-        self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
+        target_less(self.budget, upscaler_reserved())
     }
+}
 
+/// The target for `budget` with `reserved` bytes held for the upscaler and
+/// frame generation: the budget less its margin, and less `reserved` on a
+/// card under [`SHARE_UNDER`] (a card with room keeps its target as before).
+/// Never below half the budget, so a wrong estimate cannot starve streaming.
+fn target_less(budget: u64, reserved: u64) -> u64 {
+    let target = budget.saturating_sub((budget / 32).max(MARGIN_LEAST));
+    if budget < SHARE_UNDER && reserved > 0 {
+        target.saturating_sub(reserved).max(budget / 2)
+    } else {
+        target
+    }
+}
+
+/// Bytes held off the target for the upscaler and frame generation, as of
+/// the last look ([`refresh_look`]); 0 with neither on.
+static UPSCALER_RESERVED: AtomicU64 = AtomicU64::new(0);
+
+/// The reservation [`Figures::target`] takes off a tight budget.
+pub(crate) fn upscaler_reserved() -> u64 {
+    UPSCALER_RESERVED.load(Relaxed)
+}
+
+/// What DLSS frame generation is held at when Streamline has reported no
+/// estimate yet (or FSR frame generation runs): its targets and input copies
+/// at 1440p to 4K.
+const FG_RESERVE_DEFAULT: u64 = 512 << 20;
+/// What Ray Reconstruction's feature and guides are held at (the SR feature
+/// kept beside it with `LARP_DLSS_KEEP_SR=1` included).
+const RR_RESERVE: u64 = 256 << 20;
+/// The most the reservation takes off the target.
+const UPSCALER_RESERVE_MOST: u64 = 1536 << 20;
+
+/// The reservation for frame generation (`fg_on`, with Streamline's
+/// `estimated_vram_usage_in_bytes` `fg_estimate`, 0 when not reported) and
+/// Ray Reconstruction (`rr_on`).
+fn upscaler_reservation(fg_on: bool, fg_estimate: u64, rr_on: bool) -> u64 {
+    let fg = match (fg_on, fg_estimate) {
+        (false, _) => 0,
+        (true, 0) => FG_RESERVE_DEFAULT,
+        (true, estimate) => estimate,
+    };
+    let rr = if rr_on { RR_RESERVE } else { 0 };
+    fg.saturating_add(rr).min(UPSCALER_RESERVE_MOST)
+}
+
+impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
@@ -175,6 +226,22 @@ fn refresh_look(l: &mut Look) {
         return;
     }
     let asked = ASKED.load(Relaxed);
+    // What the upscaler and frame generation hold or are about to make, for
+    // the target of a tight budget: taken before the figures, so every
+    // reader of this frame's figures goes by the same target.
+    let fg_on = crate::dlssfg::generated_each() > 0;
+    // Streamline's estimate is DLSS-G's alone (FSR's held at the default).
+    let dlss_g = matches!(crate::dlssfg::running(), Some(crate::dlssfg::Generator::Dlss));
+    let fg_estimate = if fg_on && dlss_g { crate::streamline::dlssg_estimated_vram() } else { 0 };
+    let reserved = upscaler_reservation(fg_on, fg_estimate, crate::rr::ready());
+    if UPSCALER_RESERVED.swap(reserved, Relaxed) != reserved && reserved != 0 {
+        tracing::debug!(
+            reserved_mb = reserved >> 20,
+            fg_on,
+            fg_estimate_mb = fg_estimate >> 20,
+            "card memory: held for the upscaler and frame generation (off the target on a budget under 10 GiB)"
+        );
+    }
     l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
@@ -707,6 +774,34 @@ mod tests {
         // (LarpCity PR #5691: the margin is a thirty-second now.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+    }
+
+    #[test]
+    fn a_tight_budget_target_leaves_room_for_dlss_g_and_rr() {
+        let margin = EIGHT_GB_BUDGET - target_less(EIGHT_GB_BUDGET, 0);
+        // Nothing on: as before.
+        assert_eq!(upscaler_reservation(false, 0, false), 0);
+        assert_eq!(target_less(EIGHT_GB_BUDGET, 0), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
+        // DLSS-G with Streamline's estimate, and without one yet.
+        let estimate = 700 << 20;
+        assert_eq!(upscaler_reservation(true, estimate, false), estimate);
+        assert_eq!(upscaler_reservation(true, 0, false), FG_RESERVE_DEFAULT);
+        // An estimate while generation is off holds nothing.
+        assert_eq!(upscaler_reservation(false, estimate, false), 0);
+        // RR alone, and both.
+        assert_eq!(upscaler_reservation(false, 0, true), RR_RESERVE);
+        assert_eq!(upscaler_reservation(true, estimate, true), estimate + RR_RESERVE);
+        // Capped.
+        assert_eq!(upscaler_reservation(true, 8 << 30, true), UPSCALER_RESERVE_MOST);
+        // An 8 GB card's target drops by the reservation.
+        let reserved = upscaler_reservation(true, estimate, true);
+        assert_eq!(target_less(EIGHT_GB_BUDGET, reserved), EIGHT_GB_BUDGET - margin - reserved);
+        // Never below half the budget.
+        assert_eq!(target_less(EIGHT_GB_BUDGET, 6 << 30), EIGHT_GB_BUDGET / 2);
+        // A card with room keeps its target.
+        for budget in [SHARE_UNDER, 16 * GIB, 24 * GIB] {
+            assert_eq!(target_less(budget, reserved), target_less(budget, 0), "budget {} MB", budget >> 20);
+        }
     }
 
     // LarpCity PR #5691: the streaming pressure.

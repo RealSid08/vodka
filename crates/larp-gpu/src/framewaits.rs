@@ -22,6 +22,13 @@
 //! around each: how long the render thread stands at the fence, and
 //! whether a pool runs out in a frame at all.
 //!
+//! A place whose loops end, nearly every time, on a sleep in which a fence
+//! moved is a poll of fence memory ([`PollPlace`]): its `Sleep(0)` and
+//! `Sleep(1)` wait for the next move of any fence instead
+//! (`crate::fence::wait_epoch`, a millisecond at most), so the poll
+//! neither spins a processor nor oversleeps the fence by a timer tick
+//! (`LARP_TITLE_POLL_WAIT=0`: the title's `Sleep` as it asked).
+//!
 //! When in the frame its threads work is told by what they call: the draws
 //! they record and the submissions they make, by the millisecond since the
 //! present before ([`happened`]). A stretch of the frame with neither is
@@ -31,7 +38,7 @@
 
 use std::cell::Cell;
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 /// A call of the title's into the layer that its frame's threads make.
@@ -240,34 +247,152 @@ fn place(key: usize) -> &'static [AtomicU64; 4] {
 /// polls test a word and sleep again.
 const LOOP_GAP: Duration = Duration::from_micros(100);
 
+/// Per place in the title that calls `Sleep` (as [`SLEEPS`]' `at`): how
+/// its loops ended, kept across reports, for whether it polls fence memory.
+struct PollPlace {
+    at: AtomicUsize,
+    /// Loops (two passes or more, [`LOOP_GAP`]) that ended.
+    ends: AtomicU32,
+    /// Of those, the ones whose last sleep saw a fence move
+    /// (`crate::fence::epoch`).
+    fence_ends: AtomicU32,
+    /// Whether its calls wait for a fence's move ([`title_sleep`]).
+    fence_poll: AtomicBool,
+}
+
+static POLLS: [PollPlace; PLACES] = [const {
+    PollPlace { at: AtomicUsize::new(0), ends: AtomicU32::new(0), fence_ends: AtomicU32::new(0), fence_poll: AtomicBool::new(false) }
+}; PLACES];
+
+/// Loop ends a place needs before it is taken for a poll of fence memory.
+const POLL_ENDS_MIN: u32 = 16;
+/// Past this many loop ends, a place's counts are halved: what it does
+/// lately weighs most.
+const POLL_ENDS_MOST: u32 = 256;
+
+/// The place `key` of [`POLLS`], which takes a free one the first time;
+/// none once all are taken.
+fn poll_place(key: usize) -> Option<&'static PollPlace> {
+    for place in &POLLS {
+        let at = match place.at.load(Relaxed) {
+            0 => place.at.compare_exchange(0, key, Relaxed, Relaxed).err().unwrap_or(key),
+            at => at,
+        };
+        if at == key {
+            return Some(place);
+        }
+    }
+    None
+}
+
+impl PollPlace {
+    /// A loop of this place ended; `fence` if a fence moved in its last
+    /// sleep (the one after which the title found what it polled). Taken
+    /// for a poll of fence memory at three in four such ends, and no
+    /// longer below one in two.
+    fn ended(&self, fence: bool) {
+        let mut ends = self.ends.fetch_add(1, Relaxed) + 1;
+        let mut fence_ends = if fence { self.fence_ends.fetch_add(1, Relaxed) + 1 } else { self.fence_ends.load(Relaxed) };
+        if ends >= POLL_ENDS_MOST {
+            // (Racing threads of one place may halve twice: counts only.)
+            ends /= 2;
+            fence_ends /= 2;
+            self.ends.store(ends, Relaxed);
+            self.fence_ends.store(fence_ends, Relaxed);
+        }
+        if ends < POLL_ENDS_MIN {
+            return;
+        }
+        let was = self.fence_poll.load(Relaxed);
+        let now = if was { fence_ends * 2 >= ends } else { fence_ends * 4 >= ends * 3 };
+        if now != was {
+            self.fence_poll.store(now, Relaxed);
+            let at = self.at.load(Relaxed).saturating_sub(1);
+            tracing::debug!(
+                place = %format!("+{at:#x}"),
+                ends,
+                fence_ends,
+                "title Sleep loop: {}",
+                if now { "a poll of fence memory, it waits for a fence's move" } else { "no longer taken for a poll of fence memory" }
+            );
+        }
+    }
+}
+
+/// Whether polls of fence memory wait for a fence's move
+/// (`LARP_TITLE_POLL_WAIT`, on unless 0).
+fn poll_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_TITLE_POLL_WAIT").ok().is_none_or(|value| value.trim() != "0"))
+}
+
+/// This thread's last `Sleep` from the title.
+#[derive(Clone, Copy)]
+struct LastSleep {
+    /// Its place (offset plus one), and that place's [`PollPlace`].
+    key: usize,
+    poll: Option<&'static PollPlace>,
+    /// When it returned, and the count of fence moves then.
+    returned: Instant,
+    seen: u32,
+    /// Whether a fence moved while it slept.
+    moved: bool,
+    /// The passes of its loop so far, it among them.
+    passes: u32,
+}
+
 thread_local! {
-    /// This thread's last `Sleep` counted: the place, and when it returned.
-    static LAST_SLEEP: Cell<Option<(usize, Instant)>> = const { Cell::new(None) };
+    /// This thread's last `Sleep` from the title.
+    static LAST_SLEEP: Cell<Option<LastSleep>> = const { Cell::new(None) };
 }
 
 /// The title called `Sleep(ms)` from `at` (the return address's offset in
-/// its image; 0: from below it), and `sleep` makes the call.
+/// its image; 0: from below it), and `sleep` makes the call. At a place
+/// found to poll fence memory, a `Sleep(0)` or `Sleep(1)` waits for the next
+/// move of a fence (a millisecond at most) instead.
 pub fn title_sleep(at: usize, ms: u32, sleep: impl FnOnce()) {
-    if !crate::cardzones::times() {
-        return sleep();
-    }
+    let times = crate::cardzones::times();
     let key = at + 1;
-    let sums = place(key);
     let began = Instant::now();
-    if let Some((last, returned)) = LAST_SLEEP.get()
-        && last == key
+    let last = LAST_SLEEP.get();
+    // Another pass of the loop the last call was a pass of.
+    let looping = last.filter(|l| l.key == key && began.duration_since(l.returned) < LOOP_GAP);
+    // A loop that ended: its place hears whether a fence moved in its last
+    // sleep.
+    if looping.is_none()
+        && let Some(l) = last
+        && l.passes >= 2
+        && let Some(poll) = l.poll
     {
-        let gap = began.duration_since(returned);
-        if gap < LOOP_GAP {
-            sums[2].fetch_add(gap.as_nanos() as u64, Relaxed);
-        }
+        poll.ended(l.moved);
     }
-    sleep();
+    let poll = match last {
+        Some(l) if l.key == key => l.poll,
+        _ => poll_place(key),
+    };
+    let passes = looping.map_or(1, |l| l.passes.saturating_add(1));
+    // The count of moves the title's last look at its word saw at least:
+    // the one at the return of the pass before, in a loop.
+    let seen = looping.map_or_else(crate::fence::epoch, |l| l.seen);
+    let sums = times.then(|| place(key));
+    if let Some(sums) = sums
+        && let Some(l) = looping
+    {
+        sums[2].fetch_add(began.duration_since(l.returned).as_nanos() as u64, Relaxed);
+    }
+    if ms <= 1 && poll.is_some_and(|p| p.fence_poll.load(Relaxed)) && poll_wait() {
+        crate::fence::wait_epoch(seen, 1);
+    } else {
+        sleep();
+    }
     let returned = Instant::now();
-    sums[0].fetch_add(1, Relaxed);
-    sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
-    sums[3].fetch_max(u64::from(ms), Relaxed);
-    LAST_SLEEP.set(Some((key, returned)));
+    let now = crate::fence::epoch();
+    LAST_SLEEP.set(Some(LastSleep { key, poll, returned, seen: now, moved: now != seen, passes }));
+    if let Some(sums) = sums {
+        sums[0].fetch_add(1, Relaxed);
+        sums[1].fetch_add(returned.duration_since(began).as_nanos() as u64, Relaxed);
+        sums[3].fetch_max(u64::from(ms), Relaxed);
+    }
 }
 
 /// The report's line for the title's `Sleep` calls.

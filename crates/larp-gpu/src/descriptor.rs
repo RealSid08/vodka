@@ -913,11 +913,9 @@ impl Views {
         self.index.remove(view);
         *current = ((generation + 1) & GENERATIONS).max(1);
         self.free.push(i);
+        // (The log's lock held over the forgetting, as before.)
         let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        ended.push(i);
         stage::forgot(i, generation);
     }
 }
@@ -1392,12 +1390,70 @@ pub(crate) fn records_line(frames: f64) {
 /// slot's view reads without a draw naming the slot (`crate::draw`'s pass
 /// over the buffer views shaders pick by index): it hears of a release
 /// here. A table's entry hears of it at once (`stage::forgot`).
-static ENDED: std::sync::Mutex<std::collections::VecDeque<(u64, u32)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+static ENDED: std::sync::Mutex<EndedLog> = std::sync::Mutex::new(EndedLog::new());
 static ENDED_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// Entries [`ENDED`] keeps: after more releases than this between two asks,
-/// the asker is told that it does not have them all.
+/// Entries [`ENDED`] keeps in order: those older are kept by entry alone
+/// ([`EndedLog::dropped`]).
 const ENDED_LOG: usize = 1 << 14;
+/// Entries [`EndedLog::dropped`] keeps at most: past it, what it held is
+/// forgotten, and an asker older than that is told that it does not have
+/// them all.
+const ENDED_DROPPED_MOST: usize = 1 << 18;
+
+/// [`ENDED`]: the last [`ENDED_LOG`] ends exactly, and per entry the count
+/// of the last of those dropped from the log, so that an asker that fell
+/// behind the log is told the entries that may have ended (a few more than
+/// did, never fewer) in place of nothing.
+struct EndedLog {
+    log: std::collections::VecDeque<(u64, u32)>,
+    dropped: std::collections::BTreeMap<u32, u64>,
+    /// Ends with counts up to this one may be missing from `dropped`.
+    floor: u64,
+}
+
+impl EndedLog {
+    const fn new() -> Self {
+        Self { log: std::collections::VecDeque::new(), dropped: std::collections::BTreeMap::new(), floor: 0 }
+    }
+
+    /// Entry `i`'s view ended: counted, under the log's lock.
+    fn push(&mut self, i: u32) {
+        let count = ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        self.put(count, i);
+    }
+
+    fn put(&mut self, count: u64, i: u32) {
+        if self.log.len() >= ENDED_LOG
+            && let Some((old, entry)) = self.log.pop_front()
+        {
+            self.dropped.insert(entry, old);
+            if self.dropped.len() > ENDED_DROPPED_MOST {
+                self.dropped.clear();
+                self.floor = self.floor.max(old);
+            }
+        }
+        self.log.push_back((count, i));
+    }
+
+    /// As [`ended_in`].
+    fn ended_in(&self, after: u64, upto: u64) -> Option<Vec<u32>> {
+        if upto <= after {
+            return Some(Vec::new());
+        }
+        let exact = self.log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1);
+        match self.log.front() {
+            None if self.floor == 0 && self.dropped.is_empty() => Some(Vec::new()),
+            Some(front) if front.0 <= after + 1 => Some(exact.collect()),
+            _ if after < self.floor => None,
+            _ => {
+                let mut out: Vec<u32> =
+                    self.dropped.iter().filter(|&(_, &count)| count > after).map(|(&entry, _)| entry).collect();
+                out.extend(exact);
+                Some(out)
+            }
+        }
+    }
+}
 
 /// How many table entries releases have ended so far. A record read after
 /// this count names a view a later release ends only with a later count.
@@ -1406,16 +1462,12 @@ pub(crate) fn ended_count() -> u64 {
 }
 
 /// The table entries whose views releases ended with counts in
-/// `(after, upto]`; `None` if the log no longer has them all.
+/// `(after, upto]`. Past the exact log, the entries it dropped with later
+/// counts are given too (an entry whose view ended again since is given
+/// once): some more than ended in the range, never fewer. `None` only if
+/// even those were lost.
 pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {
-    if upto <= after {
-        return Some(Vec::new());
-    }
-    let log = ENDED.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|e| e.0 > after + 1) {
-        return None;
-    }
-    Some(log.iter().rev().skip_while(|e| e.0 > upto).take_while(|e| e.0 > after).map(|e| e.1).collect())
+    ENDED.lock().unwrap_or_else(|e| e.into_inner()).ended_in(after, upto)
 }
 
 /// The table entry the record at `handle` names, if it names one: a view of
@@ -1455,11 +1507,8 @@ pub(crate) fn forget(resource: usize) {
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
-        if ended.len() == ENDED_LOG {
-            ended.pop_front();
-        }
         // (The count is given under the log's lock: the log's are in order.)
-        ended.push_back((ENDED_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1, i));
+        ended.push(i);
         // Under the lock: a staged view made of the entry after this asks
         // for its generation and finds the new one.
         stage::forgot(i, generation);
@@ -1963,6 +2012,38 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod placed_view_tests {
     use super::*;
+
+    #[test]
+    fn ended_log_overflow_gives_dropped_entries_not_none() {
+        let mut log = EndedLog::new();
+        assert_eq!(log.ended_in(0, 0), Some(vec![]));
+        let total = ENDED_LOG as u64 + 100;
+        // Entry of count c: c % 1000 (entries end again and again).
+        for count in 1..=total {
+            log.put(count, (count % 1000) as u32);
+        }
+        // Within the log: exact.
+        let mut got = log.ended_in(total - 3, total).unwrap();
+        got.sort_unstable();
+        let mut want: Vec<u32> = (total - 2..=total).map(|c| (c % 1000) as u32).collect();
+        want.sort_unstable();
+        assert_eq!(got, want);
+        // Older than the log: every entry that ended after the count.
+        let got = log.ended_in(50, total).expect("dropped entries are kept by entry");
+        for count in 51..=total {
+            assert!(got.contains(&((count % 1000) as u32)), "count {count}");
+        }
+        // Past the summary's bounds: told that some are missing.
+        let mut log = EndedLog::new();
+        let many = (ENDED_LOG + ENDED_DROPPED_MOST + 2) as u64;
+        for count in 1..=many {
+            log.put(count, count as u32);
+        }
+        assert!(log.floor > 0);
+        assert_eq!(log.ended_in(0, many), None);
+        let got = log.ended_in(log.floor, many).unwrap();
+        assert!(got.contains(&(many as u32)));
+    }
 
     #[test]
     fn normalization_keeps_address_and_buffer_fields() {

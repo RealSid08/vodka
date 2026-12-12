@@ -47,7 +47,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Resource};
+use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 use crate::host::{HostList, host};
@@ -89,12 +89,20 @@ pub(crate) struct Shadow {
     verified: Mutex<Vec<u64>>,
     /// Clean spans `(from, to) -> (guarded, asked_at, region_epoch)` for O(1)
     /// skip checks without scanning `copied`.
-    clean_spans: Mutex<std::collections::HashMap<(usize, usize), (bool, u64, u64)>>,
+    clean_spans: Mutex<crate::host::FastMap<(usize, usize), (bool, u64, u64)>>,
+    /// The entry of `clean_spans` last stored or found, read with no lock
+    /// ([`LastClean`]): most copies are brought up to date over the same
+    /// span submission after submission.
+    last_clean: LastClean,
     /// Whether the memory is write-watched: unknown, yes, no, or guarded view.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Pending>,
+    /// `pending`'s length, stored under its lock at each change: a copy
+    /// no shader of a submission in the air writes (most of them) is
+    /// brought up to date without taking that lock ([`Shadow::update`]).
+    pending_len: AtomicUsize,
     /// How many submissions not yet copied back declared each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
     flights: Mutex<Flights>,
@@ -654,8 +662,8 @@ pub(crate) fn relay_fetched(number: u64) {
 #[derive(Default)]
 struct Pending {
     list: Vec<(usize, usize)>,
-    set: std::collections::HashSet<(usize, usize)>,
-    closed: std::collections::HashSet<(usize, usize)>,
+    set: crate::host::FastSet<(usize, usize)>,
+    closed: crate::host::FastSet<(usize, usize)>,
 }
 
 impl Pending {
@@ -695,7 +703,69 @@ impl std::ops::Deref for Pending {
 }
 
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct Flights(crate::host::FastMap<(usize, usize), (u32, u64)>);
+
+/// A copy's clean span last stored or found in `Shadow::clean_spans`,
+/// `(from, to) -> (guarded, asked_at, region_epoch)`, read with no lock.
+/// A sequence lock: `seq` is odd while a writer stores, and a reader
+/// takes the words only if `seq` was even and the same before and after
+/// it read them. A writer that finds another storing stores nothing (it
+/// is a cache: the next lookup goes to `clean_spans`). What it answers
+/// is checked exactly as an entry of `clean_spans` is
+/// (`crate::watch::clean_ahead_or_journal`,
+/// `crate::watch::clean_guarded_or_journal`): every tuple ever stored
+/// for a span was stored in `clean_spans` for it too, and an older one
+/// than the map holds only asks the journal about more of its entries.
+#[derive(Default)]
+struct LastClean {
+    /// 0: nothing stored yet.
+    seq: AtomicU64,
+    /// `from`, `to` with [`LastClean::GUARDED`], `asked_at`,
+    /// `region_epoch`.
+    words: [AtomicU64; 4],
+}
+
+impl LastClean {
+    /// In `words[1]`: the span is guarded view memory.
+    const GUARDED: u64 = 1 << 63;
+
+    /// The tuple stored for exactly `(from, to)`, if it is the one stored.
+    #[inline]
+    fn get(&self, from: usize, to: usize) -> Option<(bool, u64, u64)> {
+        let seq = self.seq.load(Ordering::Acquire);
+        if seq == 0 || seq & 1 != 0 {
+            return None;
+        }
+        let words = self.words.each_ref().map(|w| w.load(Ordering::Relaxed));
+        std::sync::atomic::fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) != seq {
+            return None;
+        }
+        (words[0] == from as u64 && words[1] & !Self::GUARDED == to as u64)
+            .then_some((words[1] & Self::GUARDED != 0, words[2], words[3]))
+    }
+
+    /// Stores `(from, to) -> (guarded, asked, ep)`, unless another thread
+    /// is storing.
+    #[inline]
+    fn set(&self, from: usize, to: usize, (guarded, asked, ep): (bool, u64, u64)) {
+        if to as u64 & Self::GUARDED != 0 {
+            return;
+        }
+        let seq = self.seq.load(Ordering::Relaxed);
+        if seq & 1 != 0
+            || self.seq.compare_exchange(seq, seq + 1, Ordering::Acquire, Ordering::Relaxed).is_err()
+        {
+            return;
+        }
+        std::sync::atomic::fence(Ordering::Release);
+        let to = to as u64 | if guarded { Self::GUARDED } else { 0 };
+        for (w, v) in self.words.iter().zip([from as u64, to, asked, ep]) {
+            w.store(v, Ordering::Relaxed);
+        }
+        self.seq.store(seq + 2, Ordering::Release);
+    }
+}
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -2036,6 +2106,13 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
+    if LOOSE.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    // Asked of the system before the lock, not under it: recording threads
+    // take `LOOSE` for every window they read (`loose`), and would wait
+    // behind `GlobalMemoryStatusEx`.
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -2043,7 +2120,6 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -2320,8 +2396,10 @@ impl Shadow {
             copied: Mutex::new(vec![0; pages as usize]),
             verified: Mutex::new(vec![0; chunks]),
             clean_spans: Mutex::default(),
+            last_clean: LastClean::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            pending_len: AtomicUsize::new(0),
             flights: Mutex::default(),
             before: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
@@ -2478,6 +2556,14 @@ impl Shadow {
                 (buffer, heap, 0)
             }
         };
+        if let Ok(dev1) = windows::core::Interface::cast::<ID3D12Device1>(&host.device)
+            && let Ok(pageable) = windows::core::Interface::cast::<ID3D12Pageable>(&heap)
+        {
+            let objects = [Some(pageable)];
+            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+            // SAFETY: single valid heap pageable and matching priority array.
+            let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
@@ -2709,6 +2795,7 @@ impl Shadow {
         }
         pending.push(range);
         pending.closed.insert(range);
+        self.pending_len.store(pending.len(), Ordering::Release);
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -2755,6 +2842,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.pending_len.store(pending.len(), Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -2784,6 +2872,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.pending_len.store(pending.len(), Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         if self.mapped {
@@ -2982,8 +3071,9 @@ impl Shadow {
     pub(crate) fn copy_back_done(&self, ranges: &[(usize, usize)]) {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-        let free: std::collections::HashSet<(usize, usize)> = free.into_iter().collect();
+        let free: crate::host::FastSet<(usize, usize)> = free.into_iter().collect();
         pending.retain(|r| !free.contains(r));
+        self.pending_len.store(pending.len(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3016,7 +3106,8 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        // (`pending_len` is stored under `pending`'s lock at each change.)
+        self.pending_len.load(Ordering::Acquire) != 0
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -3213,14 +3304,20 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        let mut busy: Vec<(usize, usize)> = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .copied()
-            .filter(|&(a, e)| a < to && e > from)
-            .collect();
+        // No range in the air (most copies): `pending`'s lock is not taken.
+        // Its length is stored under the lock at each change, so the load
+        // reads it as a lock taken here would, before or after a change.
+        let mut busy: Vec<(usize, usize)> = if self.pending_len.load(Ordering::Acquire) == 0 {
+            Vec::new()
+        } else {
+            self.pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .filter(|&(a, e)| a < to && e > from)
+                .collect()
+        };
         // Diagnostics: the bytes left alone under shader writes
         // (`crate::askwhy`).
         #[cfg(feature = "diagnostics")]
@@ -3419,10 +3516,18 @@ impl Shadow {
     fn update_free(&self, from: usize, to: usize) -> usize {
         let mode = self.watched.load(Ordering::Relaxed);
         if mode != NOT_WATCHED {
-            let cached = {
+            // The span last found clean first, with no lock (`LastClean`);
+            // else `clean_spans`, and what it holds for the span becomes
+            // the last found.
+            let cached = self.last_clean.get(from, to).or_else(|| {
                 let spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
-                spans.get(&(from, to)).copied()
-            };
+                let found = spans.get(&(from, to)).copied();
+                drop(spans);
+                if let Some(found) = found {
+                    self.last_clean.set(from, to, found);
+                }
+                found
+            });
             if let Some((is_guarded, last_asked, prev_ep)) = cached {
                 let still_clean = if is_guarded && mode == WATCHED_GUARDED {
                     crate::watch::clean_guarded_or_journal(from, to, last_asked, Some(prev_ep))
@@ -3435,6 +3540,8 @@ impl Shadow {
                     if new_ep != prev_ep {
                         let mut spans = self.clean_spans.lock().unwrap_or_else(|e| e.into_inner());
                         spans.insert((from, to), (is_guarded, last_asked, new_ep));
+                        drop(spans);
+                        self.last_clean.set(from, to, (is_guarded, last_asked, new_ep));
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3471,6 +3578,8 @@ impl Shadow {
                             spans.clear();
                         }
                         spans.insert((from, to), (true, now, ep));
+                        drop(spans);
+                        self.last_clean.set(from, to, (true, now, ep));
                     }
                     #[cfg(feature = "diagnostics")]
                     {
@@ -3513,6 +3622,8 @@ impl Shadow {
                         spans.clear();
                     }
                     spans.insert((from, to), (false, now, ep));
+                    drop(spans);
+                    self.last_clean.set(from, to, (false, now, ep));
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3542,6 +3653,8 @@ impl Shadow {
                         spans.clear();
                     }
                     spans.insert((from, to), (true, now, ep));
+                    drop(spans);
+                    self.last_clean.set(from, to, (true, now, ep));
                 }
                 #[cfg(feature = "diagnostics")]
                 {
@@ -3717,6 +3830,9 @@ impl Shadow {
     /// writing, cut to title memory `[from, to)`: what a refresh leaves
     /// alone, as [`Shadow::update`] does.
     fn busy(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if self.pending_len.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
         self.pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -6173,6 +6289,68 @@ mod card_dirty_tests {
 
 /// Mirror windows clipped to the taken-free gap, and the 64 KiB-shifted
 /// alias lines for stride-12 views (issue #266).
+#[cfg(test)]
+mod last_clean_tests {
+    use super::LastClean;
+
+    #[test]
+    fn answers_only_the_span_stored_last() {
+        let last = LastClean::default();
+        assert_eq!(last.get(0x1000, 0x2000), None, "nothing stored yet");
+        last.set(0x1000, 0x2000, (false, 7, 0xfeed));
+        assert_eq!(last.get(0x1000, 0x2000), Some((false, 7, 0xfeed)));
+        assert_eq!(last.get(0x1000, 0x2001), None);
+        assert_eq!(last.get(0x0fff, 0x2000), None);
+        last.set(0x3000, 0x4000, (true, 9, 1));
+        assert_eq!(last.get(0x1000, 0x2000), None, "replaced by the later span");
+        assert_eq!(last.get(0x3000, 0x4000), Some((true, 9, 1)));
+    }
+
+    #[test]
+    fn a_store_while_another_stores_is_dropped() {
+        let last = LastClean::default();
+        last.set(0x1000, 0x2000, (false, 1, 2));
+        // A writer mid-store: odd sequence. Readers miss, writers skip.
+        let seq = last.seq.load(std::sync::atomic::Ordering::Relaxed);
+        last.seq.store(seq + 1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(last.get(0x1000, 0x2000), None);
+        last.set(0x5000, 0x6000, (false, 3, 4));
+        last.seq.store(seq, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(last.get(0x1000, 0x2000), Some((false, 1, 2)));
+        assert_eq!(last.get(0x5000, 0x6000), None);
+    }
+
+    #[test]
+    fn readers_never_see_a_torn_tuple() {
+        use std::sync::Arc;
+        let last = Arc::new(LastClean::default());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (last, stop) = (last.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut i = 1u64;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    // Every word derived from `i`: a torn read mixes two.
+                    let k = (i % 4) as usize;
+                    last.set(0x1000 * (k + 1), 0x1000 * (k + 2), (k % 2 == 1, i, i.wrapping_mul(3)));
+                    i += 1;
+                }
+            })
+        };
+        for _ in 0..200_000 {
+            for k in 0..4usize {
+                if let Some((guarded, asked, ep)) = last.get(0x1000 * (k + 1), 0x1000 * (k + 2)) {
+                    assert_eq!(guarded, k % 2 == 1);
+                    assert_eq!(asked % 4, k as u64);
+                    assert_eq!(ep, asked.wrapping_mul(3));
+                }
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+    }
+}
+
 #[cfg(test)]
 mod taken_memory_tests {
     use super::*;

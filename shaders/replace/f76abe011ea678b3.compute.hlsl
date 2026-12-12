@@ -3327,84 +3327,27 @@ void comp_main()
     {
         heap_RWBuffer_float4(min(asuint(asfloat(table_lists.Load<uint>((min((((_87 + 256u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), 999999u))[min((_11316 ? ((_65 << 7u) + _81) : _81), 134217727u)] = float4(asfloat(_11312), asfloat(_11316 ? _11312 : _11313), asfloat(_11316 ? _11312 : _11314), asfloat(_11316 ? _11312 : _11315));
     }
-    uint _11344 = _106 + (_101 >> 5u);
-    _50[_11344] = WaveActiveBallot(true).x;
-    GroupMemoryBarrierWithGroupSync();
-    uint _11346 = _106 + 1u;
-    GroupMemoryBarrierWithGroupSync();
+    // WaveMatch (this file's change to the translation's end): the console code counts, once per distinct key among
+    // the console wave's lanes with one (`_11312`, 65535 for none), the lanes with that key, and one lane adds the count
+    // to the key's word of the bin counts; the translation ran that over the console's wave of 64 as two host waves
+    // meeting through group-shared words 1024 and 1025, a loop of ten barriers a pass, a pass per distinct key. Here
+    // each host wave groups its own lanes by key (WaveMatch) and the lowest lane of each group (firstbitlow) adds the
+    // group's size (countbits): the same adds split between the two host waves, integer adds whose returned value
+    // (`_11447`) nothing reads, so the counts end the same.
     uint _11353 = min((((_87 + 192u) >> 5u) << 2u), 2147483584u);
-    uint _11357;
-    uint _11354 = 0u;
-    uint _11356 = 1u;
-    bool _11358;
-    for (;;)
+    if (_11316)
     {
-        _11358 = 0u != _11356;
-        uint _11359 = WaveReadLaneFirst(_11312);
-        uint4 _11360 = WaveActiveBallot(_11358);
-        uint _11361 = _11360.x;
-        uint _11362 = _11360.y;
-        bool _11366 = _11361 != 0u;
-        bool _11368 = _11366 || (_11362 != 0u);
-        uint _11372 = WaveReadLaneAt(_11312, _11368 ? (_11366 ? firstbitlow(_11361) : (firstbitlow(_11362) + 32u)) : WaveGetLaneIndex());
-        _50[_11344] = uint(_11368);
-        GroupMemoryBarrierWithGroupSync();
-        uint _11375 = _50[_106];
-        uint _11376 = _50[_11346];
-        GroupMemoryBarrierWithGroupSync();
-        _50[_11344] = _11368 ? _11372 : _11359;
-        GroupMemoryBarrierWithGroupSync();
-        uint _11377 = _50[_106];
-        uint _11378 = _50[_11346];
-        GroupMemoryBarrierWithGroupSync();
-        uint _11382 = (_11375 != 0u) ? _11377 : ((_11376 != 0u) ? _11378 : _11377);
-        bool _11383 = _11382 == _11312;
-        bool _11385 = _11358 && (_11316 && _11383);
-        _50[_11344] = WaveActiveSum(uint(_11385));
-        GroupMemoryBarrierWithGroupSync();
-        uint _11388 = _50[_106];
-        uint _11389 = _50[_11346];
-        GroupMemoryBarrierWithGroupSync();
-        uint _11390 = _11388 + _11389;
-        _50[_11344] = WaveActiveBallot(_11385).x;
-        GroupMemoryBarrierWithGroupSync();
-        uint _11400 = _50[_106];
-        uint _11401 = _50[_11346];
-        GroupMemoryBarrierWithGroupSync();
-        uint _11403 = firstbitlow(_11401);
-        uint _11411 = (_101 < 32u) ? 0u : (_101 - 32u);
-        uint _11419 = _11385 ? (countbits((_11411 >= 32u) ? 4294967295u : ((1u << (_11411 & 31u)) - 1u)) + (_11385 ? countbits((_101 >= 32u) ? 4294967295u : ((1u << (_101 & 31u)) - 1u)) : 0u)) : 0u;
-        uint _11448;
-        if (_11358 ? (_11316 ? (_11383 ? (!(((_11400 != 0u) ? firstbitlow(_11400) : ((_11401 == 0u) ? _11403 : (_11403 + 32u))) == _11419)) : true) : true) : true)
+        uint4 _wm_mask = WaveMatch(_11312);
+        uint _wm_first = (_wm_mask.x != 0u) ? firstbitlow(_wm_mask.x) : ((_wm_mask.y != 0u) ? (firstbitlow(_wm_mask.y) + 32u) : ((_wm_mask.z != 0u) ? (firstbitlow(_wm_mask.z) + 64u) : (firstbitlow(_wm_mask.w) + 96u)));
+        if (WaveGetLaneIndex() == _wm_first)
         {
-            _11448 = _11419;
-        }
-        else
-        {
-            uint _11425 = _11382 * 4u;
+            uint _11390 = countbits(_wm_mask.x) + countbits(_wm_mask.y) + countbits(_wm_mask.z) + countbits(_wm_mask.w);
+            uint _11425 = _11312 * 4u;
             uint _11430 = asuint(asfloat(table_lists.Load<uint>((_11353 >> 2u) * 4 + 0)));
             uint _11438 = asuint(asfloat(view_shifts.Load<uint>((min((min(_11430, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
             uint _11439 = _11425 + _11438;
             uint _11447;
             heap_RWByteAddressBuffer(min(_11430, 999999u)).InterlockedAdd((min(((_11439 < _11438) ? _11425 : _11439), 2147483584u) >> 2u) * 4 + 0, _11390, _11447);
-            _11448 = _11390;
-        }
-        _11357 = _11358 ? (1u ^ (_11358 ? uint(_11358 && _11383) : _11448)) : _11448;
-        _50[_11344] = WaveActiveBallot(0u != _11357).x;
-        GroupMemoryBarrierWithGroupSync();
-        uint _11456 = _50[_106];
-        uint _11457 = _50[_11346];
-        GroupMemoryBarrierWithGroupSync();
-        uint _11355 = _11354 + 1u;
-        if (((countbits(_11456) + countbits(_11457)) != 0u) && (_11355 < 4096u))
-        {
-            _11354 = _11355;
-            _11356 = _11357;
-            continue;
-        }
-        else
-        {
-            break;
         }
     }
 }

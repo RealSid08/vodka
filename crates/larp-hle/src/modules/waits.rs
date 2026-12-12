@@ -1,7 +1,9 @@
 //! The title's `Sleep`, passed to the host with the call's place in the
 //! title noted for the frame's waits (`larp_gpu::framewaits`): its
 //! polls sleep where its render thread ends a frame and where one of its
-//! pools has run out, and only the place tells those apart.
+//! pools has run out, and only the place tells those apart. A place found
+//! to poll fence memory waits there for a fence's move in place of the
+//! `Sleep(0)`/`Sleep(1)` it asked for (`LARP_TITLE_POLL_WAIT=0`: never).
 #![allow(non_snake_case)]
 
 use crate::{HleModule, hle_export, runtime};

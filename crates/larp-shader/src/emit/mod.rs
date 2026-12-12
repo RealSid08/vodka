@@ -101,6 +101,9 @@ mod bitcode;
 /// The wave-wide retry of SCC joined behind a per-lane skip, by thread-group size.
 #[cfg(test)]
 mod widen_tests;
+/// One group barrier per exchange of a console wave's two host waves, by the pairs taken in turn.
+#[cfg(test)]
+mod exchange_tests;
 pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;

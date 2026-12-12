@@ -4425,8 +4425,12 @@ impl State {
         // last one: the title wrote the slot (`HostHeap::buffer_changes`),
         // a release ended its view (`descriptor::ended_in`), or the host
         // copies of its memory changed (`descriptor::stage::changes_in`).
-        // At a heap's first pass, and after more releases or changes than
-        // their logs keep, it looks at all of them.
+        // Changes and releases older than their exact logs are kept coarse
+        // (copy changes by 2 MiB block, releases by entry) and name a few
+        // more slots than they must; past even those, releases name every
+        // slot that names an entry. Only at a heap's first pass, and after
+        // more copy changes than the coarse summary keeps, does it look at
+        // all of them.
         let mut kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
         let picks = kept
             .get_or_insert_with(Default::default)
@@ -4442,10 +4446,18 @@ impl State {
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
-            (1.., Some(changes), Some(entries)) => {
+            (1.., Some(changes), entries) => {
                 let written = slots.len();
-                for entry in entries {
-                    slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
+                match entries {
+                    Some(entries) => {
+                        for entry in entries {
+                            slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
+                        }
+                    }
+                    // More releases than even the release log's summary
+                    // keeps: a release ends only a view of a table entry,
+                    // so the slots whose view names one, not every slot.
+                    None => slots.extend(picks.by_entry.iter().map(|&(_, slot)| slot)),
                 }
                 let released = slots.len();
                 if !changes.is_empty() {

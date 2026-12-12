@@ -157,6 +157,8 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     // SAFETY: the title passes one of our lists; a command list is recorded
     // by one thread at a time and `host` / `state` are disjoint fields.
     let Some(list) = (unsafe { (*ptr).host.as_ref() }) else { return };
+    // Draw state and draw-time work follow the list's copies on the card.
+    end_copy_run(list);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -198,8 +200,18 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
         .collect()
 }
 
-/// The host list behind a title list, if there is a host GPU.
+/// The host list behind a title list, if there is a host GPU. Its run of
+/// copies on the card ends first ([`end_copy_run`]): whatever the caller
+/// records next follows them.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let host = host_list_for_copy(this)?;
+    end_copy_run(host);
+    Some(host)
+}
+
+/// [`host_list`] with its run of copies on the card left open: for the
+/// title's copies, which join the run or end it themselves.
+fn host_list_for_copy<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let this = thin::for_external(this);
     if this.is_null() {
         return None;
@@ -251,6 +263,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    end_copy_run(host);
     host.note_gpu_work();
     host.bump_indirect_epoch();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -433,6 +446,9 @@ fn cut(this: This, wait: ValueWait) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
+    // The part closes here (or the wait moves to its start): its copies on
+    // the card end first.
+    end_copy_run(current);
     list.state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -529,6 +545,8 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
+    // The part may close here: its copies on the card end first.
+    end_copy_run(current);
     list.state
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -646,6 +664,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if let Some(host) = list.host.as_ref() {
+            forget_copy_run(host);
+        }
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -741,6 +762,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if let Some(host) = list.host.as_ref() {
+            forget_copy_run(host);
+        }
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -917,7 +941,21 @@ extern "system" fn list_query(this: This, iid: *const Iid, out: *mut This) -> HR
     object::answer(LIST, iid, object::is(iid, &LIST_IIDS).then_some(this), out)
 }
 extern "system" fn list_release(this: This) -> u32 {
-    object::release_boxed::<List>(this)
+    // A list let go of with a run of copies open (never closed): the run
+    // goes with its host list, unrecorded.
+    let key = if OPEN_RUNS.load(std::sync::atomic::Ordering::Acquire) != 0 && !this.is_null() {
+        // SAFETY: the title passes one of our lists, alive until released.
+        unsafe { (*this.cast::<List>()).host.as_ref() }.map(run_key)
+    } else {
+        None
+    };
+    let left = object::release_boxed::<List>(this);
+    if left == 0
+        && let Some(key) = key
+    {
+        run_end(key);
+    }
+    left
 }
 extern "system" fn list_type(this: This) -> u32 {
     // SAFETY: `this` is one of our lists.
@@ -1117,6 +1155,175 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     Some(unsafe { data.add(offset as usize) })
 }
 
+/// A range of a host resource that a copy on the card reads or writes: the
+/// resource (its address), then the bytes `start..end` of a buffer, or the
+/// whole of a texture ([`Span::whole`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Span {
+    resource: usize,
+    start: u64,
+    end: u64,
+}
+
+impl Span {
+    /// `len` bytes at `at` of buffer `resource`.
+    fn bytes(resource: usize, at: u64, len: u64) -> Span {
+        Span { resource, start: at, end: at.saturating_add(len) }
+    }
+
+    /// All of `resource` (a texture: its subresources are not told apart).
+    fn whole(resource: usize) -> Span {
+        Span { resource, start: 0, end: u64::MAX }
+    }
+
+    fn overlaps(self, other: Span) -> bool {
+        self.resource == other.resource && self.start < other.end && other.start < self.end
+    }
+}
+
+/// The spans of each kind a run keeps ([`CopyRun`]), on the stack: a copy
+/// that would keep more waits instead, and the run starts its spans anew.
+const RUN_SPANS: usize = 16;
+
+/// Copies on the card recorded into a host list one after another, with
+/// no other work between them (`copy_owned`, the read back into memory the
+/// GPU owns, a copy from memory the GPU owns into a texture): one
+/// `CopyBefore` where the run starts and one `CopyAfter` where it ends
+/// ([`end_copy_run`]: before the list's next other work, a barrier of the
+/// title's, a cut, or its close), instead of the two around each copy
+/// ([`crate::barriers::Wait`]). Between them a `CopyBetween` only before a
+/// copy that reads or writes what an earlier one of the run wrote, or
+/// writes what one read. The spans are those since the run started or last
+/// waited.
+///
+/// Every copy of a run follows the run's `CopyBefore`, which follows all
+/// the list's earlier work: only the run's own copies can race with it.
+/// A list buffer that carries a copy from a buffer to itself (fresh, and a
+/// legacy transition between its two copies) is no span.
+#[derive(Default, Debug)]
+struct CopyRun {
+    open: bool,
+    written: smallvec::SmallVec<[Span; RUN_SPANS]>,
+    read: smallvec::SmallVec<[Span; RUN_SPANS]>,
+}
+
+impl CopyRun {
+    /// A copy that reads `reads` and writes `writes` joins the run: the
+    /// wait to record before it, if any (`CopyBefore` where the run starts;
+    /// `CopyBetween` where it overlaps the run, or the run would keep too
+    /// many spans).
+    fn copy(&mut self, reads: &[Span], writes: &[Span]) -> Option<crate::barriers::Wait> {
+        let wait = if !self.open {
+            self.open = true;
+            Some(crate::barriers::Wait::CopyBefore)
+        } else if self.written.len() + writes.len() > RUN_SPANS
+            || self.read.len() + reads.len() > RUN_SPANS
+            || reads.iter().any(|r| self.written.iter().any(|w| r.overlaps(*w)))
+            || writes.iter().any(|w| self.written.iter().chain(&self.read).any(|x| w.overlaps(*x)))
+        {
+            Some(crate::barriers::Wait::CopyBetween)
+        } else {
+            None
+        };
+        if wait.is_some() {
+            // Everything before the wait is done with by the copies after.
+            self.written.clear();
+            self.read.clear();
+        }
+        self.written.extend_from_slice(writes);
+        self.read.extend_from_slice(reads);
+        wait
+    }
+
+    /// The run ends: whether it was open (its `CopyAfter` is to be
+    /// recorded).
+    fn end(&mut self) -> bool {
+        let open = self.open;
+        self.open = false;
+        self.written.clear();
+        self.read.clear();
+        open
+    }
+}
+
+/// The open copy runs, by host list ([`run_key`]): few at a time (one per
+/// list recording copies right now). Entries go when their run ends, so the
+/// vector's room is reused and nothing is allocated once it has grown.
+static RUNS: std::sync::Mutex<Vec<(usize, CopyRun)>> = std::sync::Mutex::new(Vec::new());
+/// How many runs [`RUNS`] holds: a list's other work, with none open, passes
+/// [`end_copy_run`] on one atomic read.
+static OPEN_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A host list's place in [`RUNS`]: its address (stable while it records:
+/// it lives in its title list until a submission takes it, closed).
+fn run_key(list: &crate::host::HostList) -> usize {
+    std::ptr::from_ref(list) as usize
+}
+
+/// [`CopyRun::copy`] of the run of host list `key`, started if none is open.
+fn run_copy(key: usize, reads: &[Span], writes: &[Span]) -> Option<crate::barriers::Wait> {
+    use std::sync::atomic::Ordering::Release;
+    let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, run)) = runs.iter_mut().find(|(k, _)| *k == key) {
+        return run.copy(reads, writes);
+    }
+    let mut run = CopyRun::default();
+    let wait = run.copy(reads, writes);
+    runs.push((key, run));
+    OPEN_RUNS.fetch_add(1, Release);
+    wait
+}
+
+/// Ends the run of host list `key`: whether one was open.
+#[inline]
+fn run_end(key: usize) -> bool {
+    if OPEN_RUNS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+        return false;
+    }
+    run_end_held(key)
+}
+
+#[cold]
+fn run_end_held(key: usize) -> bool {
+    use std::sync::atomic::Ordering::Release;
+    let mut runs = RUNS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(at) = runs.iter().position(|(k, _)| *k == key) else {
+        return false;
+    };
+    let (_, mut run) = runs.swap_remove(at);
+    OPEN_RUNS.fetch_sub(1, Release);
+    run.end()
+}
+
+/// A copy on the card that reads `reads` and writes `writes` is about to be
+/// recorded into `list`: the wait it needs there, if any ([`CopyRun`]).
+fn copy_in_run(list: &crate::host::HostList, reads: &[Span], writes: &[Span]) {
+    if let Some(wait) = run_copy(run_key(list), reads, writes) {
+        crate::barriers::wait(list, wait);
+    }
+}
+
+/// The run of copies on the card of `list` ends, if one is open: its
+/// `CopyAfter`. Before any other work the list records (through
+/// [`host_list`], [`with_state`], [`with_recording`]), a cut ([`cut`],
+/// [`end_at_write`]) and its close ([`close`]); one atomic read when no run
+/// is open.
+#[inline]
+fn end_copy_run(list: &crate::host::HostList) {
+    if run_end(run_key(list)) {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    }
+}
+
+/// A closed host list's run, if one were open, is dropped unrecorded (the
+/// list's close ended it, so none is; said once if one is).
+fn forget_copy_run(list: &crate::host::HostList) {
+    if run_end(run_key(list)) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::warn!("copies: a closed host list still had a run of copies on the card open (said once)"));
+    }
+}
+
 /// A GPU copy of the title's, `len` bytes from title address `src` to
 /// `dst`, of which a side is memory the GPU owns
 /// (`crate::regions::owned`), or whose source lies in a buffer object of
@@ -1127,8 +1334,10 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
 /// declared written and put back into title memory after the submission. A
 /// buffer object's copy holds the object's bytes as they were at the
 /// recording (its first use uploads them; `tex_cmd_copy`'s staging buffer
-/// is released right after the copy is recorded). False otherwise: the copy
-/// is done in title memory at submission, as before.
+/// is released right after the copy is recorded). It joins the list's run
+/// of copies on the card ([`CopyRun`]): the run's wait after it is recorded
+/// before the list's next other work. False otherwise: the copy is done in
+/// title memory at submission, as before.
 fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
     let n = len as usize;
     // A buffer object of the class as the destination leaves it first: the
@@ -1182,33 +1391,51 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
-    list.note_gpu_work();
-    list.bump_indirect_epoch();
-    // SAFETY: an open list; the ranges lie in the live buffers (checked
-    // above), which the list keeps.
-    unsafe {
-        if std::sync::Arc::ptr_eq(&from, &to) {
-            // One buffer: through one of the list's own.
-            use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
-                crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
-                return true;
-            };
+    let (read, written) = {
+        use windows::core::Interface;
+        (
+            Span::bytes(from.buffer.as_raw() as usize, at, len),
+            Span::bytes(to.buffer.as_raw() as usize, into, len),
+        )
+    };
+    if std::sync::Arc::ptr_eq(&from, &to) {
+        // One buffer: through one of the list's own, fresh (no span of the
+        // run: the legacy transition between its two copies orders them).
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
+            crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
+            return true;
+        };
+        copy_in_run(list, &[read], &[]);
+        list.note_gpu_work();
+        list.bump_indirect_epoch();
+        // SAFETY: an open list; the ranges lie in the live buffers (checked
+        // above), which the list keeps; `through` is fresh, so in the common
+        // state until this copy.
+        unsafe {
             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
             list.list.ResourceBarrier(&[crate::host::transition(
                 &through,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
-            list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
-            list.keep(&through);
-        } else {
-            list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
+        // The write into the buffer after its read (where the two ranges
+        // overlap, `CopyBetween`).
+        copy_in_run(list, &[], &[written]);
+        // SAFETY: as above.
+        unsafe { list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len) };
+        list.keep(&through);
+    } else {
+        copy_in_run(list, &[read], &[written]);
+        list.note_gpu_work();
+        list.bump_indirect_epoch();
+        // SAFETY: an open list; the ranges lie in the live buffers (checked
+        // above), which the list keeps.
+        unsafe { list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len) };
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    // (The run's `CopyAfter` waits for the list's next other work:
+    // `end_copy_run`.)
     true
 }
 
@@ -1223,7 +1450,9 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
-    if let Some(list) = host_list(this)
+    // (On the card it joins the list's run of copies; otherwise nothing is
+    // recorded now.)
+    if let Some(list) = host_list_for_copy(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
         && !crate::rt::size_copied(list, to as usize, from as usize, len)
@@ -1249,7 +1478,9 @@ fn unlike(dst: This, src: This) -> bool {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _zone = larp_tracy::zone_fine!("list: copy resource");
-    let Some(list) = host_list(this) else {
+    // (A buffer copy on the card joins the list's run of copies; a texture
+    // copy ends it.)
+    let Some(list) = host_list_for_copy(this) else {
         return;
     };
     if let (Some(to), Some(from)) = (
@@ -1259,6 +1490,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         if unlike(dst, src) {
             return;
         }
+        end_copy_run(list);
         // A source the title fills holds what its statements put there
         // (diagnostics: a use before any, counted).
         #[cfg(feature = "diagnostics")]
@@ -1314,7 +1546,9 @@ extern "system" fn copy_texture_region(
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     // SAFETY: the title passes both locations (null is tolerated).
-    let (Some(list), Some(&dst), Some(&src)) = (host_list(this), unsafe { dst.as_ref() }, unsafe {
+    // (A copy from memory the GPU owns, or a read back into it, joins the
+    // list's run of copies on the card; any other ends it.)
+    let (Some(list), Some(&dst), Some(&src)) = (host_list_for_copy(this), unsafe { dst.as_ref() }, unsafe {
         src.as_ref()
     }) else {
         return;
@@ -1359,6 +1593,9 @@ extern "system" fn copy_texture_region(
     let _upload; // keeps the source alive while this call records it
     #[cfg(feature = "diagnostics")]
     let mut read = None;
+    // In the list's run of copies on the card ([`CopyRun`]): the span the
+    // copy reads there (none for a list buffer of the run's own).
+    let mut in_run: Option<Option<Span>> = None;
     if src.kind == FOOTPRINT {
         let (Some(host), Some(bytes)) = (crate::host::host(), src.footprint.bytes()) else {
             return;
@@ -1368,11 +1605,13 @@ extern "system" fn copy_texture_region(
         };
         // Memory the GPU owns: from its host copy, on the card.
         let (buffer, offset) = if crate::regions::owned(data as usize, bytes as usize) {
-            let Some(placed) = owned_footprint_source(list, host, data as u64, bytes) else {
+            let Some((buffer, offset, reads)) = owned_footprint_source(list, host, data as u64, bytes) else {
                 return;
             };
-            placed
+            in_run = Some(reads);
+            (buffer, offset)
         } else {
+            end_copy_run(list);
             let Some((buffer, staging)) = list.upload(host, bytes) else {
                 return;
             };
@@ -1393,6 +1632,7 @@ extern "system" fn copy_texture_region(
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
         };
+        end_copy_run(list);
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1428,6 +1668,10 @@ extern "system" fn copy_texture_region(
         }
     }
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
+    if let Some(reads) = in_run {
+        // From memory the GPU owns: the texture is written in the run.
+        copy_in_run(list, reads.as_slice(), &[Span::whole(to.as_raw() as usize)]);
+    }
     list.note_gpu_work();
     list.bump_indirect_epoch();
     // SAFETY: an open list; both locations in the host's layout, naming
@@ -1447,17 +1691,20 @@ extern "system" fn copy_texture_region(
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 /// memory at `data` from, memory the GPU owns: its host copy, where the
 /// offset suits a placed footprint (512 bytes); else a buffer of the list's
-/// own the bytes are first copied into on the card. `None` (said once) if
-/// there is no host copy.
+/// own the bytes are first copied into on the card (a copy of the list's
+/// run of copies, [`CopyRun`]). With them the span of the host copy the
+/// caller's copy reads in the run, if it reads the host copy itself (none
+/// for the list's buffer). `None` (said once) if there is no host copy.
 fn owned_footprint_source(
     list: &crate::host::HostList,
     host: &crate::host::Host,
     data: u64,
     bytes: u64,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64, Option<Span>)> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
     };
+    use windows::core::Interface;
     let Some(shadow) = crate::shadow::find(data, bytes).filter(|s| s.left(data) >= bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
@@ -1466,14 +1713,18 @@ fn owned_footprint_source(
     #[cfg(feature = "diagnostics")]
     crate::regions::on_card(0, data as usize, bytes as usize);
     let at = shadow.offset(data);
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    let read = Span::bytes(shadow.buffer.as_raw() as usize, at, bytes);
     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
-        return Some((shadow.buffer.clone(), at));
+        // (The caller's copy joins the run.)
+        return Some((shadow.buffer.clone(), at, Some(read)));
     }
     let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, bytes) else {
         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
         return None;
     };
+    // `through` is no span of the run: fresh, and the legacy transition
+    // below orders its read by the caller's copy after this write.
+    copy_in_run(list, &[read], &[]);
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
     unsafe {
@@ -1485,7 +1736,7 @@ fn owned_footprint_source(
         )]);
     }
     list.keep(&through);
-    Some((through, 0))
+    Some((through, 0, None))
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -1553,7 +1804,16 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        // A copy of the list's run of copies on the card ([`CopyRun`]): the
+        // texture read, the footprint's rows of the host copy written.
+        copy_in_run(
+            list,
+            &[Span::whole(texture.as_raw() as usize)],
+            &[Span::bytes(buffer.as_raw() as usize, placed.offset, size.max(bytes))],
+        );
+        // (What the run's waits noted of the list before each copy.)
+        list.note_gpu_barrier_work();
+        list.bump_indirect_epoch();
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -1562,9 +1822,11 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        // (The run's `CopyAfter` waits for the list's next other work.)
         return Ok(());
     }
+    // Into a buffer of ours, read when the list has run: not of the run.
+    end_copy_run(list);
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -1861,7 +2123,9 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
-    if let Some(list) = host_list(this)
+    // (On the card it joins the list's run of copies; otherwise it is made
+    // at submission.)
+    if let Some(list) = host_list_for_copy(this)
         && dst != 0
         && src != 0
         && !copy_owned(list, dst, src, len)
@@ -2969,3 +3233,127 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod copy_run_tests {
+    use super::{CopyRun, RUN_SPANS, Span, run_copy, run_end};
+    use crate::barriers::Wait;
+
+    type Op<'a> = (&'a [Span], &'a [Span]);
+
+    /// A copy that reads `reads` and writes `writes`.
+    fn c<'a>(reads: &'a [Span], writes: &'a [Span]) -> Op<'a> {
+        (reads, writes)
+    }
+
+    /// The waits a run records for copies `(reads, writes)` in order, then
+    /// whether its end records the wait after it.
+    fn waits(copies: &[Op<'_>]) -> (Vec<Option<Wait>>, bool) {
+        let mut run = CopyRun::default();
+        let waits = copies.iter().map(|(r, w)| run.copy(r, w)).collect();
+        (waits, run.end())
+    }
+
+    fn count(waits: &[Option<Wait>], wait: Wait) -> usize {
+        waits.iter().filter(|w| **w == Some(wait)).count()
+    }
+
+    const A: usize = 0x1000;
+    const B: usize = 0x2000;
+
+    #[test]
+    fn spans_overlap_only_on_one_resource_and_shared_bytes() {
+        assert!(Span::bytes(A, 0, 16).overlaps(Span::bytes(A, 8, 16)));
+        assert!(!Span::bytes(A, 0, 16).overlaps(Span::bytes(A, 16, 16)));
+        assert!(!Span::bytes(A, 0, 16).overlaps(Span::bytes(B, 0, 16)));
+        assert!(Span::whole(A).overlaps(Span::bytes(A, 1 << 40, 1)));
+        assert!(!Span::bytes(A, 0, 0).overlaps(Span::bytes(A, 0, 16)));
+    }
+
+    #[test]
+    fn copies_apart_wait_once_before_and_once_after() {
+        let (waits, after) = waits(&[
+            c(&[Span::bytes(A, 0, 64)], &[Span::bytes(B, 0, 64)]),
+            c(&[Span::bytes(A, 64, 64)], &[Span::bytes(B, 64, 64)]),
+            c(&[Span::bytes(A, 128, 64)], &[Span::bytes(B, 128, 64)]),
+            // Reading what an earlier copy read is no hazard.
+            c(&[Span::bytes(A, 0, 64)], &[Span::bytes(B, 192, 64)]),
+        ]);
+        assert_eq!(waits[0], Some(Wait::CopyBefore));
+        assert_eq!(count(&waits, Wait::CopyBefore), 1);
+        assert_eq!(count(&waits, Wait::CopyBetween), 0);
+        assert!(after, "the run's end records its CopyAfter");
+    }
+
+    #[test]
+    fn a_copy_over_an_earlier_one_waits_between() {
+        // Reads what the first wrote.
+        let (from, to) = ([Span::bytes(A, 0, 64)], [Span::bytes(B, 0, 64)]);
+        let first = c(&from, &to);
+        let (raw, _) = waits(&[first, c(&[Span::bytes(B, 32, 8)], &[Span::bytes(A, 512, 8)])]);
+        assert_eq!(raw, [Some(Wait::CopyBefore), Some(Wait::CopyBetween)]);
+        // Writes what the first wrote.
+        let (waw, _) = waits(&[first, c(&[Span::bytes(A, 256, 8)], &[Span::bytes(B, 60, 8)])]);
+        assert_eq!(waw, [Some(Wait::CopyBefore), Some(Wait::CopyBetween)]);
+        // Writes what the first read.
+        let (war, _) = waits(&[first, c(&[Span::bytes(B, 256, 8)], &[Span::bytes(A, 0, 8)])]);
+        assert_eq!(war, [Some(Wait::CopyBefore), Some(Wait::CopyBetween)]);
+        // A texture written whole, then read back.
+        let (texture, _) =
+            waits(&[c(&[Span::bytes(A, 0, 64)], &[Span::whole(B)]), c(&[Span::whole(B)], &[Span::bytes(A, 4096, 64)])]);
+        assert_eq!(texture, [Some(Wait::CopyBefore), Some(Wait::CopyBetween)]);
+    }
+
+    #[test]
+    fn a_wait_between_starts_the_spans_anew() {
+        let (waits, _) = waits(&[
+            c(&[Span::bytes(A, 0, 64)], &[Span::bytes(B, 0, 64)]),
+            c(&[Span::bytes(B, 0, 64)], &[Span::bytes(A, 1024, 64)]),
+            // The first copy's write is behind the wait: no second one.
+            c(&[Span::bytes(A, 2048, 64)], &[]),
+            c(&[Span::bytes(B, 0, 8)], &[]),
+        ]);
+        assert_eq!(waits, [Some(Wait::CopyBefore), Some(Wait::CopyBetween), None, None]);
+    }
+
+    #[test]
+    fn a_full_run_waits_between_instead_of_growing() {
+        let copies: Vec<([Span; 1], [Span; 1])> = (0..=RUN_SPANS as u64)
+            .map(|i| ([Span::bytes(A, i * 64, 64)], [Span::bytes(B, i * 64, 64)]))
+            .collect();
+        let copies: Vec<Op<'_>> = copies.iter().map(|(r, w)| c(r, w)).collect();
+        let (waits, after) = waits(&copies);
+        assert_eq!(waits[0], Some(Wait::CopyBefore));
+        assert_eq!(count(&waits, Wait::CopyBetween), 1);
+        assert_eq!(waits[RUN_SPANS], Some(Wait::CopyBetween));
+        assert!(after);
+    }
+
+    #[test]
+    fn a_run_ends_once_and_starts_again() {
+        let mut run = CopyRun::default();
+        assert!(!run.end(), "no run open: nothing to wait for");
+        assert_eq!(run.copy(&[Span::bytes(A, 0, 8)], &[Span::bytes(B, 0, 8)]), Some(Wait::CopyBefore));
+        assert!(run.end());
+        assert!(!run.end());
+        // After the end even the same ranges start a new run, not a wait between.
+        assert_eq!(run.copy(&[Span::bytes(B, 0, 8)], &[Span::bytes(A, 0, 8)]), Some(Wait::CopyBefore));
+    }
+
+    #[test]
+    fn host_lists_keep_their_own_runs() {
+        // Keys no host list has (the addresses of these locals).
+        let (one, two) = (0u8, 0u8);
+        let (one, two) = (std::ptr::from_ref(&one) as usize, std::ptr::from_ref(&two) as usize);
+        let copy = |key| run_copy(key, &[Span::bytes(A, 0, 8)], &[Span::bytes(B, 0, 8)]);
+        assert_eq!(copy(one), Some(Wait::CopyBefore));
+        assert_eq!(copy(two), Some(Wait::CopyBefore));
+        // The same copy again: over its own write.
+        assert_eq!(copy(one), Some(Wait::CopyBetween));
+        assert_eq!(run_copy(one, &[Span::bytes(A, 64, 8)], &[Span::bytes(B, 64, 8)]), None);
+        assert!(run_end(one), "the flush records CopyAfter");
+        assert!(!run_end(one));
+        assert!(run_end(two));
+        assert!(!run_end(two));
+    }
+}

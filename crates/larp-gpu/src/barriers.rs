@@ -1201,14 +1201,18 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 }
 
 /// A wait of the layer's own: what follows it, and why.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Wait {
-    /// Before a copy on the card (`crate::list` `copy_owned`, the texture
-    /// and buffer copies of memory the GPU owns).
+    /// Before a run of copies on the card (`crate::list` `copy_owned`, the
+    /// texture and buffer copies of memory the GPU owns): recorded when a
+    /// run starts, not before each copy of it.
     CopyBefore,
-    /// Between the two copies through a list buffer of `copy_owned`.
+    /// Between two copies of one run on the card where the later one reads
+    /// or writes a range an earlier one wrote, or writes a range an earlier
+    /// one read (`crate::list` `CopyRun`).
     CopyBetween,
-    /// After a copy on the card.
+    /// After a run of copies on the card: recorded when the run ends, before
+    /// the list's next other work or its close.
     CopyAfter,
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
@@ -1221,8 +1225,9 @@ impl Wait {
     /// - After the clamp: its compute writes before; the fetch after.
     /// - Before a copy: earlier accesses, including copies and uploads
     ///   recorded outside this helper; the copy after, named by its sync.
-    /// - Between the two copies through a list buffer: the first copy's
-    ///   read of a range the second writes.
+    /// - Between copies of one run: the earlier copies' reads and writes
+    ///   before; the later copies after (read after write, write after
+    ///   write, write after read), named by its sync.
     /// - After a copy: its reads and writes before; anything after.
     /// - Before the dump's copies: anything before; the copies after.
     ///
@@ -1232,7 +1237,7 @@ impl Wait {
     fn global(self) -> Global {
         match self {
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
-            Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
+            Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
@@ -1242,9 +1247,9 @@ impl Wait {
     #[cfg(feature = "diagnostics")]
     fn name(self) -> &'static str {
         match self {
-            Wait::CopyBefore => "before a copy on the card",
-            Wait::CopyBetween => "between the copies through a list buffer",
-            Wait::CopyAfter => "after a copy on the card",
+            Wait::CopyBefore => "before a run of copies on the card",
+            Wait::CopyBetween => "between overlapping copies of a run on the card",
+            Wait::CopyAfter => "after a run of copies on the card",
             Wait::Dump => "before the dump's copies of the draw above",
         }
     }
@@ -1310,7 +1315,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     crate::passes::by(wait.site());
     list.note_gpu_barrier_work();
     list.bump_indirect_epoch();
-    record(&list.list7, &[wait.global()], &[]);
+    record_on(list, &[wait.global()], &[]);
 }
 
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
@@ -1431,35 +1436,51 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
 
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
+/// Asks the list its type ([`record_typed`]); a caller holding the
+/// [`HostList`] uses [`record_on`], which knows it.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let on_compute = crate::queues::async_compute()
         && unsafe { list7.GetType() }
             == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    record_typed(list7, on_compute, globals, textures);
+}
+
+/// [`record`] into host list `list`, whose type it was made with
+/// (`HostList::compute`: a `D3D12_COMMAND_LIST_TYPE_COMPUTE` list), so no
+/// `GetType` call is made.
+fn record_on(list: &HostList, globals: &[Global], textures: &[Texture]) {
+    record_typed(&list.list7, list.compute, globals, textures);
+}
+
+/// The barriers sanitized for a compute list kept on the stack up to this
+/// many of each kind (more spill to the heap).
+const ON_STACK: usize = 16;
+
+/// [`record`] into `list7`, a `D3D12_COMMAND_LIST_TYPE_COMPUTE` list if
+/// `on_compute` (its barriers sanitized for that type first, on the stack:
+/// no allocation for up to [`ON_STACK`] of each kind).
+fn record_typed(list7: &ID3D12GraphicsCommandList7, on_compute: bool, globals: &[Global], textures: &[Texture]) {
     if on_compute {
-        let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
-        let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
-        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
-        let mut count = 0;
-        if !g.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: g.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
-            };
-            count += 1;
-        }
-        if !t.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_TEXTURE,
-                NumBarriers: t.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
-            };
-            count += 1;
-        }
-        // SAFETY: an open compute list; `g` and `t` outlive the call.
-        unsafe { list7.Barrier(&groups[..count]) };
+        let g: smallvec::SmallVec<[Global; ON_STACK]> = globals.iter().map(sanitize_compute_global).collect();
+        let t: smallvec::SmallVec<[Texture; ON_STACK]> = textures.iter().map(sanitize_compute_texture).collect();
+        // SAFETY: an open compute list; `g` and `t` outlive the call (they
+        // are dropped after it, at the end of this block).
+        unsafe { record_groups(list7, &g, &t) };
         return;
     }
+    // SAFETY: an open list; the barriers are the caller's and outlive the
+    // call.
+    unsafe { record_groups(list7, globals, textures) };
+}
+
+/// One `Barrier` call of `globals` and `textures` as they are, a group of
+/// each kind there is (nothing for none).
+///
+/// # Safety
+/// `list7` is open; `Global` has `D3D12_GLOBAL_BARRIER`'s layout and
+/// `Texture` `D3D12_TEXTURE_BARRIER`'s, and the textures they name are held
+/// by the caller.
+unsafe fn record_groups(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1478,9 +1499,12 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
         };
         count += 1;
     }
-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
-    // call, and the textures they borrow are held by the caller.
+    if count == 0 {
+        return;
+    }
+    // SAFETY: as the caller promises: an open list; the barriers have the
+    // host's layouts and outlive the call, and the textures they borrow are
+    // held by the caller.
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
@@ -1563,7 +1587,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 list.note_gpu_barrier_work();
             }
             list.bump_indirect_epoch();
-            record(&list.list7, &read.kept, &read.textures);
+            record_on(list, &read.kept, &read.textures);
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1608,7 +1632,7 @@ pub(crate) fn sync_wait(list: &HostList) {
     crate::passes::by(stats::SITE_SYNC);
     list.note_barriers(&[FULL], &[]);
     list.bump_indirect_epoch();
-    record(&list.list7, &[FULL], &[]);
+    record_on(list, &[FULL], &[]);
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_SYNC);
 }

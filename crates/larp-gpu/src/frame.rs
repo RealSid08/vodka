@@ -27,7 +27,7 @@ const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Final spin-wait margin before a frame-wait deadline (`1.5 ms`), absorbing
 /// Windows `sleep()` timer overshoot (~0.5–1.5 ms) for smooth 30/40/60 FPS cap
 /// frame pacing.
-const SPIN_MARGIN: Duration = Duration::from_micros(1500);
+pub(crate) const SPIN_MARGIN: Duration = Duration::from_micros(1500);
 
 /// Splits a wait duration into `(coarse_sleep, spin_tail)`: sleeps up to
 /// [`SPIN_MARGIN`] before the deadline and spins the remaining tail.
@@ -97,6 +97,7 @@ pub fn apply_live_fps(fps: Option<u32>) {
 }
 
 fn set_clock_interval(interval: Duration) {
+    CAP_US.store(interval.as_micros().min(u128::from(u32::MAX)) as u64, Ordering::Relaxed);
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -108,6 +109,26 @@ fn set_clock_interval(interval: Duration) {
         interval,
         first,
     });
+}
+
+/// The frame cap in force: the interval last set (by the title or the live
+/// `frame_rate` setting), in microseconds; 0 before any was set.
+static CAP_US: AtomicU64 = AtomicU64::new(0);
+
+/// The title's frame cap as a frame interval in microseconds (0: none set
+/// yet), for Reflex's own frame limiter (`crate::reflex`).
+pub(crate) fn cap_interval_us() -> u32 {
+    CAP_US.load(Ordering::Relaxed) as u32
+}
+
+/// Whether a wait for `kind` with time-out `limit` is the blocking flip wait
+/// that paces the title, and Reflex's frame limiter paces it instead: the
+/// wait then ends at once, so the title is not held twice (Reflex's sleep
+/// before the game tick and this one, beating against each other) and its
+/// present is not held past the frame Reflex timed. Origin waits and polls
+/// are as before.
+fn paced_by_reflex(kind: u32, limit: Duration, interval: Duration, reflex_limiting: bool) -> bool {
+    reflex_limiting && kind != ORIGIN && limit >= interval
 }
 
 fn effective_interval_us(asked_us: u32) -> Duration {
@@ -211,8 +232,9 @@ pub(crate) extern "system" fn wait(
     let origin = kind == ORIGIN;
     let (mut tick, mut wait) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
+    let interval = clock_interval();
     // A poll: its time is up before the clock's next tick can come.
-    let _timed = crate::framewaits::call(if limit < clock_interval() {
+    let _timed = crate::framewaits::call(if limit < interval {
         crate::framewaits::Call::EventPoll
     } else {
         crate::framewaits::Call::EventWait
@@ -228,6 +250,13 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
+    // Reflex's frame limiter is the one pacer (`crate::reflex::limiting`):
+    // the flip wait ends now, on no tick of its own (the clock's ticks stay
+    // as they are for when Reflex stops limiting).
+    let reflex_paced = paced_by_reflex(kind, limit, interval, crate::reflex::limiting());
+    if reflex_paced {
+        wait = Duration::ZERO;
+    }
     let wait_us = wait.min(limit).as_micros() as u64;
     crate::framewaits::slept(wait_us);
     crate::host::note_hitch_us(crate::host::HITCH_FRAME_WAIT, wait_us);
@@ -236,7 +265,9 @@ pub(crate) extern "system" fn wait(
         TIMEOUT
     } else {
         sleep_then_spin(wait);
-        last(kind).fetch_max(tick, Ordering::Relaxed);
+        if !reflex_paced {
+            last(kind).fetch_max(tick, Ordering::Relaxed);
+        }
         S_OK
     };
     #[cfg(feature = "diagnostics")]
@@ -318,6 +349,20 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(5));
 
         sleep_then_spin(Duration::MAX);
+    }
+
+    #[test]
+    fn only_the_blocking_flip_wait_is_left_to_reflex() {
+        const FLIP: u32 = 2;
+        let interval = Duration::from_micros(33_333);
+        let blocking = Duration::from_millis(100);
+        let poll = Duration::from_millis(1);
+        assert!(paced_by_reflex(FLIP, blocking, interval, true));
+        // Without Reflex limiting, the clock paces as before.
+        assert!(!paced_by_reflex(FLIP, blocking, interval, false));
+        // The origin event and polls keep the clock.
+        assert!(!paced_by_reflex(ORIGIN, blocking, interval, true));
+        assert!(!paced_by_reflex(FLIP, poll, interval, true));
     }
 
     #[test]

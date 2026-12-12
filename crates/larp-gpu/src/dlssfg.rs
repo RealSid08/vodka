@@ -518,6 +518,9 @@ struct Inputs {
 
 /// A slot with no references outside the pool is safe to write again.
 /// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
+/// (A pair DLSS-G reads at a present, tagged valid until then, is held a
+/// frame longer than its list: [`Presenting::retire_after_present`]. That is
+/// one slot more in use at a time, about three in all.)
 const COPY_SLOTS: usize = 12;
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
@@ -984,6 +987,51 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
+/// Held from taking the swap chain's current buffer to presenting it, so the
+/// pacer can present with [`PRESENTING`] let go and no other picture of ours
+/// is put into the same buffer before that present. Taken after
+/// [`PRESENTING`] (never the other way round).
+static SHOWING: Mutex<()> = Mutex::new(());
+
+/// A picture of ours put into the swap chain's current buffer, to be
+/// presented; holds [`SHOWING`] until it is.
+struct PendingPresent {
+    swap_chain: IDXGISwapChain3,
+    _order: MutexGuard<'static, ()>,
+}
+
+impl PendingPresent {
+    fn present(self) {
+        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+        let (sync_interval, flags) = crate::host::present_params();
+        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        PRESENTED.fetch_add(1, Relaxed);
+    }
+}
+
+/// The value of a [`Presenting`]'s fence at which a thing its lists name is
+/// let go ([`Presenting::reap`]: once the fence has reached it), `sent` being
+/// the value signalled behind the list run last: that list's own, or, for a
+/// thing Streamline reads at the present that follows that list
+/// ([`Presenting::retire_after_present`]), the next list's, which is only
+/// sent after that present.
+fn retire_at(sent: u64, after_present: bool) -> u64 {
+    sent + u64::from(after_present)
+}
+
+/// The pacer's spin before a picture's time: the condition variable's wait
+/// is whole milliseconds and the system's timer overshoots by up to as much,
+/// so it is woken this early and spins the rest (as `crate::frame` does).
+const PACER_SPIN: Duration = crate::frame::SPIN_MARGIN;
+
+/// With [`PRESENTING`] held: waits for a present the pacer is making with it
+/// let go, so the caller's own present (or a resize) never runs beside one
+/// of ours. No new one starts while [`PRESENTING`] is held.
+fn after_our_present() {
+    drop(held(&SHOWING));
+}
+
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
@@ -1072,13 +1120,44 @@ impl Presenting {
 
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
-        self.retiring.push((self.sent, thing));
+        self.retiring.push((retire_at(self.sent, false), thing));
+    }
+
+    /// Keeps `thing`, which the list of ours run last tagged for Streamline
+    /// as valid until the present the caller makes next
+    /// (`crate::streamline::tags_valid_until_present`), until DLSS-G has read
+    /// it at that present: until the list of ours run *next* has finished.
+    ///
+    /// That list is sent to the graphics queue, the queue the swap chain
+    /// presents on, after that present has returned. DLSS-G reads a frame's
+    /// tagged inputs in its present and holds the presenting queue until it
+    /// has (`DLSSGQueueParallelismMode::eBlockPresentingClientQueue`, the
+    /// mode [`crate::streamline::dlssg`] gives), so our fence passing the
+    /// next list's value says on the CPU that the reading is over, whichever
+    /// queue then writes the thing again (the title's upscaler dispatch,
+    /// whose list copies into [`COPIES`], may be on the compute queue) and
+    /// whenever it is released. Until then the share held here keeps a pair
+    /// of input copies out of [`copy_slot`]'s idle slots, and a picture alive.
+    /// With no list after it (DLSS-G paused or off) it is kept until the next
+    /// one: one pair of copies and one picture, which the pool and
+    /// [`Presenting::pictures`] hold anyway.
+    fn retire_after_present(&mut self, thing: Box<dyn std::any::Any + Send>) {
+        self.retiring.push((retire_at(self.sent, true), thing));
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+        if let Some(pending) = self.show_recorded(host, shown) {
+            pending.present();
+        }
+    }
+
+    /// [`Presenting::show`] up to its present, which is returned to be made
+    /// (with [`PRESENTING`] let go, by the pacer); `None` if nothing ran.
+    fn show_recorded(&mut self, host: &Host, shown: Shown) -> Option<PendingPresent> {
+        let order = held(&SHOWING);
+        let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1088,7 +1167,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(back) = back else { return None };
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
@@ -1131,17 +1210,7 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
-        }
-    }
-
-    fn present(&self) {
-        let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let (sync_interval, flags) = crate::host::present_params();
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
-        PRESENTED.fetch_add(1, Relaxed);
+        ran.then(|| PendingPresent { swap_chain: self.swap_chain.clone(), _order: order })
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1370,6 +1439,7 @@ pub(crate) fn present(
         {
             // The layer's own generation (FSR's) goes off first.
             let mut presenting = held(&PRESENTING);
+            after_our_present();
             if running() == Some(Generator::Fsr) {
                 switch(&mut presenting, host, swap_chain, (window, format), (Generator::Fsr, 0));
             } else {
@@ -1385,6 +1455,7 @@ pub(crate) fn present(
         side.reap();
     }
     let mut presenting = held(&PRESENTING);
+    after_our_present();
     if target.1 == 0 && generated_each() == 0 {
         drop_finished(&mut presenting);
         return false;
@@ -1608,6 +1679,38 @@ static SL_EACH: AtomicU32 = AtomicU32::new(0);
 static SL_EARLIER: Mutex<Option<View>> = Mutex::new(None);
 static SL_SIDE: Mutex<Option<Presenting>> = Mutex::new(None);
 
+/// Presents in a row without inputs or a usable camera (a capture read back
+/// at once, a menu, a cut) that DLSS-G is kept on through before it is
+/// switched off: switching it per frame churns `slDLSSGSetOptions` and
+/// Streamline's pacing. The first frame with inputs after a gap is given
+/// with `reset`.
+const SL_OFF_AFTER_MISSING: u32 = 30;
+
+/// Counts DLSS-G's presents without inputs ([`SL_OFF_AFTER_MISSING`]).
+#[derive(Debug, Default)]
+struct SlGap {
+    missing: u32,
+}
+
+impl SlGap {
+    const NEW: SlGap = SlGap { missing: 0 };
+
+    /// A present without usable inputs: true when DLSS-G is to be switched
+    /// off (the gap has gone on for [`SL_OFF_AFTER_MISSING`] presents).
+    fn missing(&mut self) -> bool {
+        self.missing = self.missing.saturating_add(1);
+        self.missing >= SL_OFF_AFTER_MISSING
+    }
+
+    /// A present with inputs: true if it ends a gap (its history is gone:
+    /// given with `reset`).
+    fn recovered(&mut self) -> bool {
+        std::mem::take(&mut self.missing) != 0
+    }
+}
+
+static SL_GAP: Mutex<SlGap> = Mutex::new(SlGap::NEW);
+
 /// Streamline's frame generation off, its resources kept.
 fn streamline_off() {
     crate::streamline::dlssg(false, 1);
@@ -1658,7 +1761,8 @@ fn sl_stretched(side: &mut Presenting, window: [u32; 2], format: DXGI_FORMAT) ->
 /// for the present the caller then makes as it always does (false: the
 /// caller presents), which Streamline turns into the generated frames and
 /// this one, each shown at its time. A frame without inputs (a menu, the
-/// loading screen, one read back at once) has DLSS-G off for its present.
+/// loading screen, one read back at once) is not generated to; DLSS-G is
+/// switched off only after [`SL_OFF_AFTER_MISSING`] such presents in a row.
 #[allow(clippy::too_many_arguments)]
 fn streamline_frame(
     host: &Host,
@@ -1708,13 +1812,35 @@ fn streamline_frame(
         crate::streamline::dlssg(false, count);
         false
     };
-    if plain {
-        return off(&mut earlier, &STEPPED_ASIDE, "plain");
-    }
-    let Some(inputs) = inputs else { return off(&mut earlier, &NO_INPUTS, "no_inputs") };
-    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
-        return off(&mut earlier, &NO_CAMERA, "no_camera");
+    // A present without usable inputs: DLSS-G stays on (Streamline is given
+    // no constants or tags for it) until the gap is long, and the next frame
+    // with inputs starts anew (`earlier` gone: `reset`).
+    let gap = |earlier: &mut Option<View>, counter: &AtomicU64, reason: &'static str| {
+        counter.fetch_add(1, Relaxed);
+        *earlier = None;
+        if held(&SL_GAP).missing() {
+            if SL_WAS_ON.swap(false, Relaxed) {
+                tracing::info!(
+                    reason,
+                    presents = SL_OFF_AFTER_MISSING,
+                    "DLSS frame generation: paused after that many presents in a row without inputs"
+                );
+            }
+            crate::streamline::dlssg(false, count);
+        }
+        false
     };
+    if plain {
+        return gap(&mut earlier, &STEPPED_ASIDE, "plain");
+    }
+    let Some(inputs) = inputs else { return gap(&mut earlier, &NO_INPUTS, "no_inputs") };
+    let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
+        return gap(&mut earlier, &NO_CAMERA, "no_camera");
+    };
+    if held(&SL_GAP).recovered() {
+        // History from before the gap is not this frame's.
+        *earlier = None;
+    }
     if frame == 0 {
         // No Reflex marker carries this present: its constants would
         // match none.
@@ -1859,7 +1985,18 @@ fn streamline_frame(
             }),
         );
     });
-    p.retire(Box::new((hudless.clone(), inputs.copies.clone())));
+    // What the list names and the tags point Streamline at: the HUD-less
+    // picture and this frame's input copies. Tagged valid until the present
+    // (Streamline keeps no copy of its own), they stay as they are until
+    // DLSS-G has read them there, past the list itself: the copies' slot is
+    // not idle and neither is released before. Tagged valid only now,
+    // Streamline copied them on the list, which is all that names them.
+    let named: Box<dyn std::any::Any + Send> = Box::new((hudless.clone(), inputs.copies.clone()));
+    if crate::streamline::tags_valid_until_present() {
+        p.retire_after_present(named);
+    } else {
+        p.retire(named);
+    }
     if !ran || !tagged {
         *held(&SL_WARPED) = None;
         return off(&mut earlier, &FAILED[Generator::Dlss.index()], "tag_failed");
@@ -1953,6 +2090,11 @@ fn streamline_frame(
         // While Alt-Tabbed / unfocused, DWM pauses DLSS-G frame pacing;
         // never burn retry attempts while unfocused.
         STUCK.store(0, Relaxed);
+    } else if crate::streamline::mfg_unlocker_loaded() {
+        // The MFG Unlocker (RTX 20/30/40) generates inside DLSS-G while
+        // Streamline's count of presented frames need not show it: cycling
+        // DLSS-G off and on every SL_STUCK_AFTER presents would only stutter.
+        STUCK.store(0, Relaxed);
     } else if TRIES.load(Relaxed) < SL_STUCK_TRIES {
         let stuck = STUCK.fetch_add(1, Relaxed) + 1;
         if stuck >= SL_STUCK_AFTER {
@@ -2012,6 +2154,7 @@ pub(crate) fn before_resize() {
         }
     }
     let mut presenting = held(&PRESENTING);
+    after_our_present();
     let Some(p) = presenting.as_mut() else { return };
     DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
     p.waiting.clear();
@@ -2020,7 +2163,10 @@ pub(crate) fn before_resize() {
     p.wait();
 }
 
-/// The thread that shows the pictures that wait, each at its time.
+/// The thread that shows the pictures that wait, each at its time: it
+/// sleeps on the condition variable until [`PACER_SPIN`] before a picture's
+/// time, spins the rest with [`PRESENTING`] let go, and presents with it let
+/// go too (the title's present is not held behind ours).
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
@@ -2029,21 +2175,53 @@ fn pacer() {
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
         presenting = match due {
             None => WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner()),
-            Some(at) => {
-                let now = Instant::now();
-                if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
-                } else {
-                    if let Some(p) = presenting.as_mut()
-                        && let Some((_, shown)) = p.waiting.pop_front()
-                    {
-                        let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
-                        p.show(host, shown);
+            Some(at) => match pacer_step(at.saturating_duration_since(Instant::now())) {
+                PacerStep::Sleep(coarse) => WAITING.wait_timeout(presenting, coarse).unwrap_or_else(|e| e.into_inner()).0,
+                PacerStep::Spin => {
+                    drop(presenting);
+                    while Instant::now() < at {
+                        std::hint::spin_loop();
                     }
-                    presenting
+                    // What waits may have changed meanwhile: looked at again.
+                    held(&PRESENTING)
                 }
-            }
+                PacerStep::Show => {
+                    let pending = presenting.as_mut().and_then(|p| {
+                        let (_, shown) = p.waiting.pop_front()?;
+                        let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                        p.show_recorded(host, shown)
+                    });
+                    if let Some(pending) = pending {
+                        drop(presenting);
+                        pending.present();
+                        held(&PRESENTING)
+                    } else {
+                        presenting
+                    }
+                }
+            },
         };
+    }
+}
+
+/// What the pacer does with `left` until the next picture's time.
+#[derive(Debug, PartialEq, Eq)]
+enum PacerStep {
+    /// Waits on the condition variable this long (woken early by a new picture).
+    Sleep(Duration),
+    /// Spins to the time, the lock let go.
+    Spin,
+    /// Shows the picture now.
+    Show,
+}
+
+fn pacer_step(left: Duration) -> PacerStep {
+    if left.is_zero() {
+        PacerStep::Show
+    } else if left > PACER_SPIN {
+        PacerStep::Sleep(left - PACER_SPIN)
+    } else {
+        PacerStep::Spin
     }
 }
 
@@ -2092,7 +2270,38 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Arc, COPY_SLOTS, CopySlot, copy_slot};
+    use super::{
+        Arc, COPY_SLOTS, CopySlot, Duration, PACER_SPIN, PacerStep, SL_OFF_AFTER_MISSING, SlGap, copy_slot, pacer_step, retire_at,
+    };
+
+    #[test]
+    fn dlss_g_stays_on_through_a_short_gap_and_goes_off_after_a_long_one() {
+        let mut gap = SlGap::NEW;
+        // One capture (plain) frame: kept on, the next frame resets.
+        assert!(!gap.missing());
+        assert!(gap.recovered());
+        // Back to normal: no reset at the next frame.
+        assert!(!gap.recovered());
+        // A gap one short of the limit keeps DLSS-G on throughout.
+        for _ in 0..SL_OFF_AFTER_MISSING - 1 {
+            assert!(!gap.missing());
+        }
+        assert!(gap.recovered());
+        // A long one switches it off at the limit and stays off after.
+        let offs: Vec<bool> = (0..SL_OFF_AFTER_MISSING + 5).map(|_| gap.missing()).collect();
+        assert_eq!(offs.iter().position(|&off| off), Some(SL_OFF_AFTER_MISSING as usize - 1));
+        assert!(offs[SL_OFF_AFTER_MISSING as usize - 1..].iter().all(|&off| off));
+        assert!(gap.recovered());
+        assert!(!gap.missing());
+    }
+
+    #[test]
+    fn the_pacer_sleeps_then_spins_then_shows() {
+        assert_eq!(pacer_step(Duration::ZERO), PacerStep::Show);
+        assert_eq!(pacer_step(PACER_SPIN), PacerStep::Spin);
+        assert_eq!(pacer_step(Duration::from_micros(200)), PacerStep::Spin);
+        assert_eq!(pacer_step(Duration::from_micros(8_333)), PacerStep::Sleep(Duration::from_micros(8_333) - PACER_SPIN));
+    }
 
     #[test]
     fn input_copy_pool_uses_only_idle_slots() {
@@ -2105,5 +2314,37 @@ mod tests {
         in_flight.pop();
         assert_eq!(copy_slot(&pool, |&key| key == last), Some(CopySlot::Reuse(last)));
         assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(last)));
+    }
+
+    /// Input copies tagged for Streamline as valid until the present are
+    /// read by DLSS-G at that present, after the list that tagged them: their
+    /// slot is neither written again nor replaced until the list of ours
+    /// sent after that present has run.
+    #[test]
+    fn copies_tagged_until_the_present_stay_out_of_the_idle_slots_past_it() {
+        let pool: Vec<_> = (0..2usize).map(Arc::new).collect();
+        // The fence's value behind the list that tags frame N; its present
+        // follows, and the list behind value N + 1 is sent after it.
+        let sent = 7;
+        // As `Presenting::reap` keeps what it retires: past the fence's value.
+        let reap = |retiring: &mut Vec<(u64, Arc<usize>)>, finished: u64| retiring.retain(|(value, _)| *value > finished);
+
+        // Valid only now (Streamline's own copies): the list alone names them.
+        let mut retiring = vec![(retire_at(sent, false), pool[0].clone())];
+        reap(&mut retiring, sent - 1);
+        assert_eq!(copy_slot(&pool, |_| true), Some(CopySlot::Reuse(1)));
+        reap(&mut retiring, sent);
+        assert_eq!(copy_slot(&pool, |_| true), Some(CopySlot::Reuse(0)));
+
+        // Valid until the present: still held when the tagging list has run
+        // (the present, and DLSS-G's reading, come after it) ...
+        let mut retiring = vec![(retire_at(sent, true), pool[0].clone())];
+        reap(&mut retiring, sent);
+        assert_eq!(copy_slot(&pool, |_| true), Some(CopySlot::Reuse(1)));
+        // ... and not replaced by copies of another shape either.
+        assert_eq!(copy_slot(&pool, |&key| key == 0), Some(CopySlot::Replace(1)));
+        // Let go once the next list, sent after that present, has run.
+        reap(&mut retiring, sent + 1);
+        assert_eq!(copy_slot(&pool, |_| true), Some(CopySlot::Reuse(0)));
     }
 }

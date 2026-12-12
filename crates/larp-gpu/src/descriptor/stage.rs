@@ -122,7 +122,7 @@
 //! [`ways`]); so does one whose bytes a list cannot name so, and one read
 //! by a stage whose program takes its entry as a slot alone, made at a bind.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
@@ -144,8 +144,19 @@ const SWEEP_FRAMES: u64 = 4;
 /// nothing for a long time has no frames to end one).
 const FRAMED_MOST: usize = 1 << 15;
 /// Changes of host copies kept for those that ask what was told since a
-/// count ([`met_since`], [`changes_in`]).
-const LOG: usize = 4096;
+/// count ([`met_since`], [`changes_in`]); older ones are folded into the
+/// coarse summary of [`Lost`].
+const LOG: usize = 1 << 16;
+/// The coarse summary's blocks: 2 MiB of title memory each.
+const LOST_SHIFT: u32 = 21;
+/// Blocks the coarse summary keeps at most (128 GiB of title memory in
+/// 2 MiB blocks); past it, what it held is forgotten ([`Lost::floor`]).
+const LOST_BLOCKS: usize = 1 << 16;
+/// A dropped change that covers more blocks than this is kept as one range
+/// ([`Lost::wide`]) and not block by block.
+const LOST_WIDE_BLOCKS: u64 = 1 << 8;
+/// Wide ranges the coarse summary keeps at most.
+const LOST_WIDE_MOST: usize = 64;
 const BUFFER: u32 = 1;
 
 /// On lines of memory of its own (64 bytes each): what recording threads
@@ -666,9 +677,174 @@ impl Drop for Live {
 }
 
 /// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// the last [`LOG`] of them as (count after it, start, end), with those
+/// older folded into 2 MiB blocks ([`Lost`]).
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+static CHANGES: Mutex<Changes> = Mutex::new(Changes::new(LOG));
+
+/// The changes dropped from [`Changes`]' exact log, coarse: per 2 MiB block
+/// of title memory the count of the last dropped change that met it, and
+/// changes too wide to keep by block as whole ranges. An asker whose count
+/// is older than the log's first is told these (with counts after its own)
+/// in place of the exact changes: a superset of them, never fewer, so it
+/// looks again at somewhat more than it must and not at everything.
+struct Lost {
+    /// Block (`address >> LOST_SHIFT`) to the count of the last dropped
+    /// change that met it.
+    blocks: BTreeMap<u64, u64>,
+    /// (first block, block past the last, count of the last change), for
+    /// changes wider than [`LOST_WIDE_BLOCKS`]; apart from each other.
+    wide: Vec<(u64, u64, u64)>,
+    /// Dropped changes with counts up to this one may be missing (the
+    /// summary grew past its bounds and was let go): an asker older than it
+    /// is told that the changes are not all there.
+    floor: u64,
+}
+
+impl Lost {
+    const fn new() -> Self {
+        Self { blocks: BTreeMap::new(), wide: Vec::new(), floor: 0 }
+    }
+
+    /// The blocks `[start, end)` meets, as (first, past the last).
+    fn blocks_of(start: u64, end: u64) -> (u64, u64) {
+        let end = end.max(start.saturating_add(1));
+        (start >> LOST_SHIFT, ((end - 1) >> LOST_SHIFT) + 1)
+    }
+
+    /// A change of count `seq` dropped from the exact log. Dropped in
+    /// order: `seq` is above every count already here.
+    fn fold(&mut self, seq: u64, start: u64, end: u64) {
+        let (first, past) = Self::blocks_of(start, end);
+        if past - first > LOST_WIDE_BLOCKS {
+            // Joined with the wide ranges it meets or touches.
+            let (mut from, mut to) = (first, past);
+            self.wide.retain(|&(f, t, _)| {
+                let apart = t < from || to < f;
+                if !apart {
+                    from = from.min(f);
+                    to = to.max(t);
+                }
+                apart
+            });
+            self.wide.push((from, to, seq));
+            if self.wide.len() > LOST_WIDE_MOST {
+                self.forget(seq);
+            }
+            return;
+        }
+        for block in first..past {
+            self.blocks.insert(block, seq);
+        }
+        if self.blocks.len() > LOST_BLOCKS {
+            self.forget(seq);
+        }
+    }
+
+    /// Lets go of all it holds, up to count `seq`.
+    fn forget(&mut self, seq: u64) {
+        self.blocks.clear();
+        self.wide.clear();
+        self.floor = self.floor.max(seq);
+    }
+
+    /// The memory changes dropped with counts after `after` met, as
+    /// ranges in order and apart; `None` if some may be missing.
+    fn since(&self, after: u64) -> Option<Vec<(u64, u64)>> {
+        if after < self.floor {
+            return None;
+        }
+        let mut blocks: Vec<(u64, u64)> = Vec::new();
+        for (&block, _) in self.blocks.iter().filter(|&(_, &seq)| seq > after) {
+            match blocks.last_mut() {
+                Some(last) if last.1 == block => last.1 = block + 1,
+                _ => blocks.push((block, block + 1)),
+            }
+        }
+        blocks.extend(self.wide.iter().filter(|w| w.2 > after).map(|&(from, to, _)| (from, to)));
+        blocks.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(blocks.len());
+        for (from, to) in blocks {
+            match out.last_mut() {
+                Some(last) if from <= last.1 => last.1 = last.1.max(to),
+                _ => out.push((from, to)),
+            }
+        }
+        Some(
+            out.into_iter()
+                .map(|(from, to)| (from << LOST_SHIFT, to.checked_shl(LOST_SHIFT).filter(|&e| e >> LOST_SHIFT == to).unwrap_or(u64::MAX)))
+                .collect(),
+        )
+    }
+
+    /// Whether a dropped change with a count after `after` may have met
+    /// `[start, end)`.
+    fn met(&self, after: u64, start: u64, end: u64) -> bool {
+        if after < self.floor {
+            return true;
+        }
+        let (first, past) = Self::blocks_of(start, end);
+        self.wide.iter().any(|&(f, t, seq)| seq > after && f < past && first < t)
+            || self.blocks.range(first..past).any(|(_, &seq)| seq > after)
+    }
+}
+
+/// The log of changes ([`CHANGES`]): the last `most` exactly, the older
+/// ones coarse ([`Lost`]).
+struct Changes {
+    log: VecDeque<(u64, u64, u64)>,
+    lost: Lost,
+    most: usize,
+}
+
+impl Changes {
+    const fn new(most: usize) -> Self {
+        Self { log: VecDeque::new(), lost: Lost::new(), most }
+    }
+
+    /// Change `seq` (above every count here) of `[start, end)`.
+    fn push(&mut self, seq: u64, start: u64, end: u64) {
+        if self.log.len() >= self.most
+            && let Some((old, from, to)) = self.log.pop_front()
+        {
+            self.lost.fold(old, from, to);
+        }
+        self.log.push_back((seq, start, end));
+    }
+
+    /// Whether changes after `after` were dropped from the exact log.
+    fn lost_after(&self, after: u64) -> bool {
+        self.log.front().is_some_and(|c| c.0 > after + 1)
+    }
+
+    /// As [`changes_in`].
+    fn changes_in(&self, after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+        if upto <= after {
+            return Some(Vec::new());
+        }
+        let exact = self.log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2));
+        if self.log.is_empty() {
+            // Nothing was ever told, or all of it was dropped.
+            return if self.lost.floor == 0 && self.lost.blocks.is_empty() && self.lost.wide.is_empty() {
+                Some(Vec::new())
+            } else {
+                self.lost.since(after)
+            };
+        }
+        if !self.lost_after(after) {
+            return Some(exact.collect());
+        }
+        let mut out = self.lost.since(after)?;
+        out.extend(exact);
+        Some(out)
+    }
+
+    /// As [`met_since`].
+    fn met_since(&self, stamp: u64, (start, end): (u64, u64)) -> bool {
+        (self.lost_after(stamp) && self.lost.met(stamp, start, end))
+            || self.log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    }
+}
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
@@ -685,10 +861,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         // Under the lock: the log's counts are in order. (After the change
         // itself: a making that began after this count saw the change.)
         let seq = SEQ.fetch_add(1, SeqCst) + 1;
-        if log.len() == LOG {
-            log.pop_front();
-        }
-        log.push_back((seq, start, end));
+        log.push(seq, start, end);
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -810,19 +983,14 @@ pub(crate) fn seq() -> u64 {
     SEQ.load(SeqCst)
 }
 
-/// The changes told with counts in `(after, upto]` as (start, end); `None`
-/// if the log no longer has them all. With `upto` a count read before a
-/// copy was found ([`seq`]), the changes that copy does not show are those
-/// of later counts.
+/// The changes told with counts in `(after, upto]` as (start, end), in no
+/// particular order. Those the exact log dropped are given as the 2 MiB
+/// blocks they met ([`Lost`], with any later change there): more memory than
+/// changed, never less. `None` only if even the coarse summary lost some.
+/// With `upto` a count read before a copy was found ([`seq`]), the changes
+/// that copy does not show are those of later counts.
 pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
-    if upto <= after {
-        return Some(Vec::new());
-    }
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
-        return None;
-    }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    CHANGES.lock().unwrap_or_else(|e| e.into_inner()).changes_in(after, upto)
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -835,11 +1003,11 @@ pub(crate) type Resolved = (Arc<crate::shadow::Shadow>, u64, u64);
 /// the view answers: a change that meets the range is told at its event.
 pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (u64, u64));
 
-/// Whether a change told after `stamp` met `[start, end)`; true too if the
-/// log no longer has them all.
-pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
-    let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+/// Whether a change told after `stamp` met `[start, end)`: exactly while
+/// the log has them all, by 2 MiB blocks for those it dropped ([`Lost`]),
+/// and true if even those were lost.
+pub(crate) fn met_since(stamp: u64, range: (u64, u64)) -> bool {
+    CHANGES.lock().unwrap_or_else(|e| e.into_inner()).met_since(stamp, range)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -2734,6 +2902,135 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MIB2: u64 = 1 << LOST_SHIFT;
+
+    /// Whether `[start, end)` lies within one of `ranges`.
+    fn covered(ranges: &[(u64, u64)], (start, end): (u64, u64)) -> bool {
+        ranges.iter().any(|&(f, t)| f <= start && end <= t)
+    }
+
+    #[test]
+    fn lost_summary_folds_dropped_changes_into_2mib_blocks() {
+        let mut lost = Lost::new();
+        // One byte in block 3, a range across blocks 5..=6, one in block 4.
+        lost.fold(1, 3 * MIB2 + 10, 3 * MIB2 + 11);
+        lost.fold(2, 5 * MIB2 + 1, 6 * MIB2 + 5);
+        lost.fold(3, 4 * MIB2, 4 * MIB2 + 1);
+        // Blocks 3..7 are adjacent: one range, whole blocks.
+        assert_eq!(lost.since(0), Some(vec![(3 * MIB2, 7 * MIB2)]));
+        // Only blocks changed after count 2: block 4.
+        assert_eq!(lost.since(2), Some(vec![(4 * MIB2, 5 * MIB2)]));
+        // After count 1: blocks 4..=6.
+        assert_eq!(lost.since(1), Some(vec![(4 * MIB2, 7 * MIB2)]));
+        assert_eq!(lost.since(3), Some(vec![]));
+
+        assert!(lost.met(0, 3 * MIB2 + 100, 3 * MIB2 + 200));
+        assert!(!lost.met(1, 3 * MIB2 + 100, 3 * MIB2 + 200));
+        assert!(lost.met(1, 6 * MIB2 + 100, 6 * MIB2 + 200));
+        assert!(!lost.met(0, 7 * MIB2, 8 * MIB2));
+        assert!(!lost.met(0, 0, 3 * MIB2));
+        // A later change of a block keeps the later count.
+        lost.fold(4, 3 * MIB2, 3 * MIB2 + 1);
+        assert!(lost.met(3, 3 * MIB2 + 100, 3 * MIB2 + 200));
+    }
+
+    #[test]
+    fn lost_summary_keeps_wide_changes_whole_and_forgets_past_its_bounds() {
+        let mut lost = Lost::new();
+        let wide = (LOST_WIDE_BLOCKS + 10) * MIB2;
+        lost.fold(1, 1 << 40, (1 << 40) + wide);
+        assert!(lost.blocks.is_empty());
+        assert_eq!(lost.since(0), Some(vec![(1 << 40, (1 << 40) + wide)]));
+        assert!(lost.met(0, (1 << 40) + 5 * MIB2, (1 << 40) + 5 * MIB2 + 1));
+        // A second wide change that meets the first is joined with it.
+        lost.fold(2, (1 << 40) + wide - MIB2, (1 << 40) + 2 * wide);
+        assert_eq!(lost.wide.len(), 1);
+        assert_eq!(lost.since(1), Some(vec![(1 << 40, (1 << 40) + 2 * wide)]));
+        // A change up to the top of memory does not overflow.
+        lost.fold(3, u64::MAX - wide, u64::MAX);
+        assert!(lost.since(2).unwrap().iter().any(|&(_, t)| t == u64::MAX));
+
+        // Past the bounds: forgotten, askers older than the floor told so.
+        let mut lost = Lost::new();
+        for i in 0..=LOST_WIDE_MOST as u64 {
+            let at = i * 4 * wide;
+            lost.fold(i + 1, at, at + wide);
+        }
+        assert_eq!(lost.floor, LOST_WIDE_MOST as u64 + 1);
+        assert_eq!(lost.since(0), None);
+        assert!(lost.met(0, 0, 1));
+        assert_eq!(lost.since(lost.floor), Some(vec![]));
+        lost.fold(LOST_WIDE_MOST as u64 + 2, 0, 1);
+        assert_eq!(lost.since(lost.floor), Some(vec![(0, MIB2)]));
+    }
+
+    #[test]
+    fn changes_overflow_gives_exact_and_coarse_ranges_not_none() {
+        let mut changes = Changes::new(4);
+        let at = |n: u64| (n * 16 * MIB2 + 64, n * 16 * MIB2 + 128);
+        for seq in 1..=10u64 {
+            let (s, e) = at(seq);
+            changes.push(seq, s, e);
+        }
+        assert_eq!(changes.log.len(), 4);
+        // Within the exact log: exact ranges.
+        let mut got = changes.changes_in(7, 10).unwrap();
+        got.sort_unstable();
+        assert_eq!(got, vec![at(8), at(9), at(10)]);
+        // Older than the log: the dropped ones by block, the rest exact,
+        // every change after the count covered.
+        let got = changes.changes_in(2, 10).expect("overflow is summarised, not lost");
+        for seq in 3..=10 {
+            assert!(covered(&got, at(seq)), "change {seq} not covered by {got:x?}");
+        }
+        for seq in 1..=2 {
+            assert!(!got.iter().any(|&(f, t)| f < at(seq).1 && at(seq).0 < t), "change {seq} is before the count");
+        }
+        assert!(got.contains(&(3 * 16 * MIB2, 3 * 16 * MIB2 + MIB2)));
+        // `met_since` agrees.
+        assert!(changes.met_since(2, at(3)));
+        assert!(!changes.met_since(2, at(2)));
+        assert!(changes.met_since(0, at(1)));
+        assert!(!changes.met_since(10, at(10)));
+        assert_eq!(changes.changes_in(10, 10), Some(vec![]));
+    }
+
+    #[test]
+    fn changes_overflow_matches_linear_oracle() {
+        // Every change after a count meets what `changes_in` gives, and
+        // `met_since` is true wherever a change after the count met.
+        let mut changes = Changes::new(16);
+        let mut all: Vec<(u64, u64, u64)> = Vec::new();
+        let mut x = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for seq in 1..=400u64 {
+            let start = next() % (1 << 36);
+            let len = 1 + next() % (8 * MIB2);
+            changes.push(seq, start, start + len);
+            all.push((seq, start, start + len));
+        }
+        for after in [0u64, 50, 200, 383, 384, 385, 399] {
+            let got = changes.changes_in(after, 400).unwrap();
+            for &(seq, s, e) in all.iter().filter(|c| c.0 > after) {
+                assert!(covered(&got, (s, e)), "after {after}: change {seq} not covered");
+                assert!(changes.met_since(after, (s, e)));
+            }
+            for _ in 0..64 {
+                let start = next() % (1 << 36);
+                let range = (start, start + 1 + next() % MIB2);
+                let truth = all.iter().any(|c| c.0 > after && c.1 < range.1 && range.0 < c.2);
+                if truth {
+                    assert!(changes.met_since(after, range));
+                }
+            }
+        }
+    }
 
     #[test]
     fn range_filter_never_has_false_negatives_across_edges_and_wide_ranges() {

@@ -15,7 +15,7 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -211,23 +211,62 @@ fn build() -> &'static [u8; 32] {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_entry(container).map(|(shader, _)| shader)
+}
+
+/// [`host_shader`], and the cache entry it was read from (none without a
+/// cache, or when the entry did not read back): what [`decode_dxil_only`]
+/// reads its host code from again once it was let go.
+pub(crate) fn host_shader_entry(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
     let translate = |c: &[u8]| larp_shader::emit::translate(c).map_err(|e| e.to_string());
     translation(container, "shader.dxil", translate)
 }
 
 /// The quad mask variant of a pixel program's translation
 /// (`larp_shader::emit::translate_quad_masked`), from the cache when there
-/// is one: an entry of its own, beside the program's translation.
-pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
+/// is one: an entry of its own, beside the program's translation. With it,
+/// that cache entry ([`host_shader_entry`]).
+pub(crate) fn host_shader_quad_masked_entry(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// The host code (DXIL) of the cache entry at `path` ([`host_shader_entry`]),
+/// and nothing else of it: one read of the file and its first words looked
+/// at, with no look at the console's container, no key (its rules, its
+/// BLAKE3) and no translation. For translations whose host code was let go
+/// (`crate::pipeline::shed_dxil`). None if the entry is gone or is not one.
+pub(crate) fn decode_dxil_only(path: &Path) -> Option<Vec<u8>> {
+    let mut bytes = std::fs::read(path).ok()?;
+    dxil_of_entry(&mut bytes)?;
+    Some(bytes)
+}
+
+/// Cuts an entry's bytes ([`encode`]) down to its host code in place: its
+/// magic, stage and length words go, and what follows the code.
+fn dxil_of_entry(bytes: &mut Vec<u8>) -> Option<()> {
+    const HEAD: usize = 4 + 4 + 4;
+    if bytes.len() < HEAD || &bytes[..4] != MAGIC {
+        return None;
+    }
+    let stage = u32::from_le_bytes(bytes[4..8].try_into().ok()?) as usize;
+    if stage >= STAGES.len() {
+        return None;
+    }
+    let len = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
+    if bytes.len() - HEAD < len {
+        return None;
+    }
+    bytes.truncate(HEAD + len);
+    bytes.drain(..HEAD);
+    Some(())
 }
 
 fn translation(
     container: &[u8],
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, Option<PathBuf>), String> {
     // The screen effects left out of this program ([`postfx_strips`]): set around the
     // translation itself, so every way to it (a cache miss, the retry of an entry that does
     // not read back, no cache) on whatever thread asks for it (a pipeline worker, the prewarm
@@ -246,7 +285,7 @@ fn translation(
             container,
             translate,
         ),
-        None => translate(container),
+        None => translate(container).map(|shader| (shader, None)),
     };
     if strips.any() {
         stripped(container, id, strips, &out);
@@ -376,7 +415,7 @@ fn postfx_key(rules: [u8; 32], strips: Strips) -> [u8; 32] {
 
 /// Says that a program was given out with screen effects left out: a warning when it does not
 /// translate without them.
-fn stripped(container: &[u8], id: &'static str, strips: Strips, out: &Result<HostShader, String>) {
+fn stripped<T>(container: &[u8], id: &'static str, strips: Strips, out: &Result<T, String>) {
     let hash = blake3::hash(container).to_hex();
     let hash = &hash[..16];
     match out {
@@ -436,7 +475,7 @@ fn cached(
     rules: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
+) -> Result<(HostShader, Option<PathBuf>), String> {
     let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
     debug_assert_eq!(input.len(), KEYED + container.len());
     let converter = Translate {
@@ -460,13 +499,13 @@ fn cached(
             };
             counter.fetch_add(1, Ordering::Relaxed);
             tracing::trace!(path = %path.display(), "shader cache: {what}");
-            return Ok(shader);
+            return Ok((shader, Some(path)));
         }
         tracing::debug!(path = %path.display(), "shader cache: entry unreadable, translated again");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    (converter.translate)(container).map(|shader| (shader, None))
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -707,6 +746,35 @@ mod tests {
         }
         // And of the rules too.
         assert_ne!(postfx_key([8; 32], Strips { vignette: true, ..none }), keys[0]);
+    }
+
+    #[test]
+    fn decode_dxil_only_reads_the_host_code_of_an_entry() {
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![1, 2, 3, 4, 5],
+            user_data: vec![UserData { index: 1, slot: 2, root: RootType::Table, dword: 3 }],
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![1],
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0; 2],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        };
+        let mut bytes = encode(&shader);
+        assert_eq!(decode(&bytes).map(|s| s.dxil), Some(vec![1, 2, 3, 4, 5]));
+        assert!(dxil_of_entry(&mut bytes).is_some());
+        assert_eq!(bytes, vec![1, 2, 3, 4, 5]);
+        // Not an entry, or one cut short.
+        assert!(dxil_of_entry(&mut b"XXXX\0\0\0\0\x05\0\0\0\x01".to_vec()).is_none());
+        let mut short = encode(&shader);
+        short.truncate(14);
+        assert!(dxil_of_entry(&mut short).is_none());
     }
 
     #[test]

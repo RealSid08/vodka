@@ -61,7 +61,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
 
@@ -142,6 +142,61 @@ static WANTED: AtomicU8 = AtomicU8::new(Mode::On as u8);
 static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
+/// The frame limit last given to the driver with the mode, in microseconds
+/// a frame (0: none; `NO_LIMIT` before the first).
+static GIVEN_LIMIT: AtomicU32 = AtomicU32::new(NO_LIMIT);
+const NO_LIMIT: u32 = u32::MAX;
+
+/// `LARP_REFLEX_LIMITER=0` keeps Reflex's own frame limiter off: the
+/// title's frame cap is then kept by the layer's clock (`crate::frame`) alone.
+fn limiter_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_REFLEX_LIMITER"))
+}
+
+/// The frame limit to give with mode `wanted`: the title's frame cap
+/// (`cap_us`, its frame interval) while the mode is on and the limiter
+/// `enabled`, else none.
+fn limit_for(wanted: u8, enabled: bool, cap_us: u32) -> u32 {
+    if wanted == Mode::Off as u8 || !enabled { 0 } else { cap_us }
+}
+
+fn limit_wanted(wanted: u8) -> u32 {
+    limit_for(wanted, limiter_enabled(), crate::frame::cap_interval_us())
+}
+
+/// When Reflex's sleep last returned (microseconds since [`epoch`], 0:
+/// never), for [`limiting`].
+static SLEPT_AT_US: AtomicU64 = AtomicU64::new(0);
+
+fn epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn now_us() -> u64 {
+    epoch().elapsed().as_micros() as u64 + 1
+}
+
+/// Whether Reflex's frame limit `limit_us`, with its last sleep at
+/// `slept_at_us` and the time now `now_us`, paces the title: given, and a
+/// sleep within four frames (at least 100 ms). Without game ticks (a
+/// loading screen) Reflex does not sleep, and the layer's clock paces again.
+fn limiting_at(limit_us: u32, slept_at_us: u64, now_us: u64) -> bool {
+    if limit_us == 0 || limit_us == NO_LIMIT || slept_at_us == 0 {
+        return false;
+    }
+    let stale_after = (u64::from(limit_us) * 4).max(100_000);
+    now_us.saturating_sub(slept_at_us) <= stale_after
+}
+
+/// Whether Reflex's own frame limiter paces the title's frames now: the
+/// driver has the mode on with the title's frame cap as its limit, and its
+/// sleep before the game tick ran lately. `crate::frame` then lets the flip
+/// wait end at once, so the one pacer is Reflex's.
+pub(crate) fn limiting() -> bool {
+    ACTIVE.load(Relaxed) && limiting_at(GIVEN_LIMIT.load(Relaxed), SLEPT_AT_US.load(Relaxed), now_us())
+}
 
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
@@ -215,8 +270,9 @@ fn wanted_now() -> u8 {
 /// to the driver first.
 fn api() -> Option<Backend> {
     let wanted = wanted_now();
-    if GIVEN.load(Relaxed) != wanted {
-        give(wanted);
+    let limit = limit_wanted(wanted);
+    if GIVEN.load(Relaxed) != wanted || GIVEN_LIMIT.load(Relaxed) != limit {
+        give(wanted, limit);
     }
     if !ACTIVE.load(Relaxed) {
         return None;
@@ -237,26 +293,31 @@ pub(crate) fn presenting_frame() -> u64 {
 
 /// Gives the mode asked for to the driver: one thread at a time.
 #[cold]
-fn give(wanted: u8) {
+fn give(wanted: u8, limit: u32) {
     static GIVING: Mutex<()> = Mutex::new(());
     let _one = GIVING.lock().unwrap_or_else(PoisonError::into_inner);
-    if GIVEN.load(Relaxed) == wanted {
+    if GIVEN.load(Relaxed) == wanted && GIVEN_LIMIT.load(Relaxed) == limit {
         return;
     }
     let on = wanted != Mode::Off as u8;
     if crate::streamline::active() {
         // Through Streamline, whose markers DLSS-G needs whatever the mode:
         // they are given with the mode off too.
-        let given = crate::streamline::reflex_mode(u32::from(wanted));
+        let given = crate::streamline::reflex_mode_limited(u32::from(wanted), limit);
         if given {
             tracing::info!(
                 mode = ?[Mode::Off, Mode::On, Mode::Boost][usize::from(wanted.min(2))],
-                "Reflex: through Streamline; the update thread sleeps before each game tick as it says"
+                frame_limit_us = limit,
+                "Reflex: through Streamline; the update thread sleeps before each game tick as it says (with a \
+                 frame limit, Reflex's sleep is the title's one pacer)"
             );
         } else {
             tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
         }
         ACTIVE.store(given, Relaxed);
+        // What was asked, given or not (`limiting` asks ACTIVE too): a
+        // refusal is not asked again at every call.
+        GIVEN_LIMIT.store(limit, Relaxed);
         GIVEN.store(wanted, Relaxed);
         return;
     }
@@ -276,7 +337,7 @@ fn give(wanted: u8) {
                 version: version::<SleepMode>(),
                 low_latency: u8::from(on),
                 boost: u8::from(boost),
-                minimum_interval_us: 0,
+                minimum_interval_us: if on { limit } else { 0 },
                 use_markers: 1,
                 use_min_queue_time: 0,
                 reserved: [0; 30],
@@ -291,7 +352,8 @@ fn give(wanted: u8) {
             } else if on {
                 tracing::info!(
                     boost,
-                    "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says"
+                    frame_limit_us = limit,
+                    "Reflex: low latency mode on; the update thread sleeps before each game tick for as long as the driver says (with a frame limit, Reflex's sleep is the title's one pacer)"
                 );
                 true
             } else {
@@ -301,6 +363,7 @@ fn give(wanted: u8) {
         }
     };
     ACTIVE.store(active, Relaxed);
+    GIVEN_LIMIT.store(limit, Relaxed);
     GIVEN.store(wanted, Relaxed);
 }
 
@@ -446,7 +509,9 @@ pub fn tick_begin() {
             // SAFETY: the host device.
             Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
         };
-        if !slept_ok {
+        if slept_ok {
+            SLEPT_AT_US.store(now_us(), Relaxed);
+        } else {
             REFUSED.fetch_add(1, Relaxed);
         }
         let slept = before.elapsed().as_micros() as u64;
@@ -556,4 +621,36 @@ pub(crate) fn line() {
         NOT_RUN.swap(0, Relaxed),
         REFUSED.swap(0, Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, NO_LIMIT, limit_for, limiting_at};
+
+    #[test]
+    fn the_frame_cap_is_given_as_reflex_limit_only_with_the_mode_on() {
+        let cap = 33_333;
+        assert_eq!(limit_for(Mode::On as u8, true, cap), cap);
+        assert_eq!(limit_for(Mode::Boost as u8, true, cap), cap);
+        assert_eq!(limit_for(Mode::Off as u8, true, cap), 0);
+        // LARP_REFLEX_LIMITER=0.
+        assert_eq!(limit_for(Mode::On as u8, false, cap), 0);
+        // No cap set yet.
+        assert_eq!(limit_for(Mode::On as u8, true, 0), 0);
+    }
+
+    #[test]
+    fn reflex_paces_only_while_it_sleeps() {
+        let limit = 16_667;
+        assert!(limiting_at(limit, 1_000, 1_000 + 16_667));
+        assert!(limiting_at(limit, 1_000, 1_000 + 100_000));
+        // No sleep for a while (a loading screen): the clock paces again.
+        assert!(!limiting_at(limit, 1_000, 1_000 + 100_001));
+        // Never slept, no limit given, or none yet.
+        assert!(!limiting_at(limit, 0, 5));
+        assert!(!limiting_at(0, 1_000, 1_001));
+        assert!(!limiting_at(NO_LIMIT, 1_000, 1_001));
+        // At 20 fps four frames are 200 ms.
+        assert!(limiting_at(50_000, 1_000, 1_000 + 200_000));
+    }
 }

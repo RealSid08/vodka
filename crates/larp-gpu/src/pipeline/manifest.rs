@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 52] = [
+const RUNTIME_ONLY: [&str; 66] = [
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
@@ -105,6 +105,20 @@ const RUNTIME_ONLY: [&str; 52] = [
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
     "LARP_LATEWARP_PATH",
+    "LARP_FRAMETIME_CSV",
+    "LARP_MEM_LOG",
+    "LARP_INPUT_SCRIPT",
+    "LARP_PERF_OVERLAY",
+    "LARP_MIP_BUDGET_MB",
+    "LARP_REFLEX_LIMITER",
+    "LARP_TITLE_POLL_WAIT",
+    "LARP_ANISO",
+    "LARP_SL_TAG_VOLATILE",
+    "LARP_SL_BUFFERS",
+    "LARP_MIP_BIAS",
+    "LARP_DSTORAGE_PRIORITY",
+    "LARP_DSTORAGE_SEQUENTIAL",
+    "LARP_RETAINED_PIPELINES",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

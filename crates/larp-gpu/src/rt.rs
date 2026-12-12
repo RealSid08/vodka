@@ -645,6 +645,135 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     }
 }
 
+// ---- reusable buffers ----
+
+/// What a buffer of [`reusable`] is for: the decoded inputs of a call's builds, its top
+/// levels' instances, a rehydrate call's scratch.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Reuse {
+    Decoded = 0,
+    Instances = 1,
+    Scratch = 2,
+}
+
+impl Reuse {
+    fn what(self) -> &'static str {
+        match self {
+            Reuse::Decoded => "ray tracing decoded inputs",
+            Reuse::Instances => "ray tracing instances",
+            Reuse::Scratch => "ray tracing scratch",
+        }
+    }
+}
+
+/// The largest piece `crate::heaps` gives (its `MOST`): a larger buffer is committed on
+/// its own.
+const HEAP_MOST: u64 = 32 << 20;
+
+/// The bytes a reusable buffer is made with for `len`: a power of two from 64 KiB up to
+/// [`HEAP_MOST`] (a piece of a heap), above it a multiple of 8 MiB, so that the sizes calls
+/// ask for, which vary, take the buffers others gave back.
+fn reuse_capacity(len: u64) -> u64 {
+    let len = len.max(64 << 10);
+    if len <= HEAP_MOST { len.next_power_of_two() } else { len.next_multiple_of(8 << 20) }
+}
+
+/// Buffers given back, each with its bytes and [`crate::host::started`] when it was given
+/// back: taken again only once [`crate::host::finished`] has reached that, so whatever
+/// submission may have used it has run (and the buffer, as every buffer at the end of a
+/// submission, is in the common state again). At most `most` buffers and, but for one,
+/// `most_bytes`: the smallest go first.
+struct Spares<T> {
+    kept: Vec<(u64, u64, T)>,
+    most: usize,
+    most_bytes: u64,
+}
+
+impl<T> Spares<T> {
+    const fn new(most: usize, most_bytes: u64) -> Self {
+        Spares { kept: Vec::new(), most, most_bytes }
+    }
+
+    /// The smallest buffer of `len` bytes or more that may be used again with `finished`
+    /// submissions run, and its bytes.
+    fn take(&mut self, len: u64, finished: u64) -> Option<(u64, T)> {
+        let i = self
+            .kept
+            .iter()
+            .enumerate()
+            .filter(|(_, (cap, since, _))| *cap >= len && *since <= finished)
+            .min_by_key(|(_, (cap, ..))| *cap)
+            .map(|(i, _)| i)?;
+        let (cap, _, t) = self.kept.swap_remove(i);
+        Some((cap, t))
+    }
+
+    /// `t` of `cap` bytes is given back at `since`; the buffers no longer kept.
+    fn give(&mut self, cap: u64, since: u64, t: T) -> Vec<T> {
+        self.kept.push((cap, since, t));
+        let mut out = Vec::new();
+        while self.kept.len() > self.most || (self.kept.len() > 1 && self.bytes() > self.most_bytes) {
+            let Some(i) = self.kept.iter().enumerate().min_by_key(|(_, (cap, ..))| *cap).map(|(i, _)| i) else { break };
+            out.push(self.kept.swap_remove(i).2);
+        }
+        out
+    }
+
+    fn bytes(&self) -> u64 {
+        self.kept.iter().map(|k| k.0).sum()
+    }
+}
+
+struct Spare(ID3D12Resource);
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Spare {}
+
+/// The [`Spares`] of each [`Reuse`].
+static SPARES: Mutex<[Spares<Spare>; 3]> = Mutex::new([
+    Spares::new(6, 96 << 20),
+    Spares::new(6, 16 << 20),
+    Spares::new(3, 192 << 20),
+]);
+
+/// A reusable buffer a list holds: given back to its [`Spares`] when the list lets it go
+/// (at its reset, after it has run).
+struct Reused {
+    kind: Reuse,
+    cap: u64,
+    buffer: Option<ID3D12Resource>,
+}
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for Reused {}
+
+impl Drop for Reused {
+    fn drop(&mut self) {
+        let Some(buffer) = self.buffer.take() else { return };
+        let since = crate::host::started();
+        let gone = SPARES.lock().unwrap_or_else(|e| e.into_inner())[self.kind as usize].give(self.cap, since, Spare(buffer));
+        for Spare(buffer) in gone {
+            crate::host::retire(buffer);
+        }
+    }
+}
+
+/// A device-local buffer of `len` bytes or more with unordered access for `kind`, in the
+/// common state (a new one, or one given back whose submissions have run: [`Spares`]), held by
+/// `l` until it is reset, then given back. In place of a [`buffer`] made and let go for each
+/// call: a rehydrate's scratch can be larger than a heap's piece, a committed resource each.
+fn reusable(l: &HostList, kind: Reuse, len: u64) -> Option<ID3D12Resource> {
+    let finished = crate::host::finished();
+    let spare = SPARES.lock().unwrap_or_else(|e| e.into_inner())[kind as usize].take(len, finished);
+    let (cap, made) = match spare {
+        Some((cap, Spare(made))) => (cap, made),
+        None => {
+            let cap = reuse_capacity(len);
+            (cap, buffer(cap, D3D12_RESOURCE_STATE_COMMON, kind.what())?)
+        }
+    };
+    l.hold(Box::new(Reused { kind, cap, buffer: Some(made.clone()) }));
+    Some(made)
+}
+
 // ---- counts ----
 
 static TIER: AtomicU64 = AtomicU64::new(0);
@@ -1039,8 +1168,8 @@ fn live_table_layout(table_words: usize, offset_words: usize) -> (u64, u64) {
 /// Minimum size of a bump-suballocated GPU slab holding [`LiveGpu`] snapshots (2 MiB).
 const LIVE_SLAB_MIN: u64 = 2 << 20;
 
-/// Append-only CPU-visible GPU slab for [`Live`] table/offset snapshots (#1444).
-/// Placed in CPU-visible VRAM (`card_mapped_buffer`) when available so `INSTANCES`
+/// Bump-allocated CPU-visible GPU slab for [`Live`] table/offset snapshots (#1444), one of
+/// a [`Ring`] reused once nothing holds it. Placed in CPU-visible VRAM (`card_mapped_buffer`) when available so `INSTANCES`
 /// binary-searches `table` in VRAM instead of across PCIe, with upload-buffer fallback.
 struct LiveSlab {
     resource: Option<ID3D12Resource>,
@@ -1061,12 +1190,82 @@ impl Drop for LiveSlab {
     }
 }
 
-struct LiveSlabCursor {
-    slab: Arc<LiveSlab>,
+/// Slabs of [`LiveSlab`] kept for reuse ([`Ring`]).
+const LIVE_RING: usize = 3;
+
+/// A ring of [`LIVE_RING`] bump-allocated slabs (#1444): snapshots are carved one after
+/// the other from the current slab; when it is full the next slab that nothing else holds
+/// (no [`Live`] and no list: a list holds the slab it reads until it is reset, after it has
+/// run) is carved from its start again, once every submission running when it was first
+/// seen held by none has finished. Only when no slab is free is a new one made
+/// ([`Ring::install`]), in place of a free one or of the oldest, which goes once its holders
+/// let it go ([`LiveSlab`]'s drop retires its buffer behind the submissions running then).
+struct Ring<S> {
+    /// Each slab and, once seen held by the ring alone, [`crate::host::started`] then.
+    slots: [Option<(Arc<S>, Option<u64>)>; LIVE_RING],
+    cur: usize,
     used: u64,
 }
 
-static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
+impl<S> Ring<S> {
+    const fn new() -> Self {
+        Ring { slots: [const { None }; LIVE_RING], cur: 0, used: 0 }
+    }
+
+    /// `total` bytes of a slab and their offset there: after the last carve of the current
+    /// slab when they fit, else from the start of a slab free as said above (`started`,
+    /// `finished`: [`crate::host::started`], [`crate::host::finished`] now) of `cap` bytes
+    /// or more. `None`: a new slab is to be installed.
+    fn carve(&mut self, total: u64, cap: impl Fn(&S) -> u64, started: u64, finished: u64) -> Option<(Arc<S>, u64)> {
+        if let Some((slab, _)) = &self.slots[self.cur]
+            && let Some(end) = self.used.checked_add(total)
+            && end <= cap(slab)
+        {
+            let at = self.used;
+            self.used = end;
+            return Some((slab.clone(), at));
+        }
+        for step in 1..=LIVE_RING {
+            let i = (self.cur + step) % LIVE_RING;
+            let Some((slab, free_since)) = &mut self.slots[i] else { continue };
+            if Arc::get_mut(slab).is_none() {
+                *free_since = None;
+                continue;
+            }
+            let since = *free_since.get_or_insert(started);
+            if finished < since || cap(slab) < total {
+                continue;
+            }
+            *free_since = None;
+            self.cur = i;
+            self.used = total;
+            return Some((slab.clone(), 0));
+        }
+        None
+    }
+
+    /// `slab`, new, becomes the current slab with its first `total` bytes carved: in an empty
+    /// slot, else in place of a slab held by the ring alone (one too small, or not yet free),
+    /// else of the oldest. The slab it replaces, to be dropped with no lock held.
+    fn install(&mut self, slab: Arc<S>, total: u64) -> Option<Arc<S>> {
+        let order: [usize; LIVE_RING] = std::array::from_fn(|k| (self.cur + k + 1) % LIVE_RING);
+        let slots = &mut self.slots;
+        let i = order
+            .iter()
+            .copied()
+            .find(|&i| slots[i].is_none())
+            .or_else(|| {
+                order.iter().copied().find(|&i| slots[i].as_mut().is_some_and(|(s, _)| Arc::get_mut(s).is_some()))
+            })
+            .unwrap_or(order[0]);
+        self.cur = i;
+        self.used = total;
+        self.slots[i].replace((slab, None)).map(|(old, _)| old)
+    }
+}
+
+/// The live tables' slabs ([`upload_live_tables`]).
+static LIVE_SLABS: Mutex<Ring<LiveSlab>> = Mutex::new(Ring::new());
 
 /// GPU-side slice of a [`Live`] snapshot's `table` and `offsets` arrays inside a [`LiveSlab`].
 struct LiveGpu {
@@ -1077,20 +1276,12 @@ struct LiveGpu {
 
 fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
     let (offsets_at, total) = live_table_layout(table.len(), offsets.len());
-    let existing = {
-        let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-        cur.as_mut().and_then(|c| {
-            let end = c.used.checked_add(total)?;
-            if end <= c.slab.cap {
-                let at = c.used;
-                c.used = end;
-                Some((c.slab.clone(), at))
-            } else {
-                None
-            }
-        })
+    let carved = {
+        let (started, finished) = (crate::host::started(), crate::host::finished());
+        let mut ring = LIVE_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        ring.carve(total, |s: &LiveSlab| s.cap, started, finished)
     };
-    let (slab, slice_at) = match existing {
+    let (slab, slice_at) = match carved {
         Some(pair) => pair,
         None => {
             let host = host()?;
@@ -1102,10 +1293,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
             // SAFETY: a live buffer.
             let gpu = unsafe { resource.GetGPUVirtualAddress() };
             let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap });
-            let old = {
-                let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
-            };
+            let old = LIVE_SLABS.lock().unwrap_or_else(|e| e.into_inner()).install(slab.clone(), total);
             drop(old);
             (slab, 0)
         }
@@ -1242,9 +1430,13 @@ fn instance_table<T>(
 
 fn upload_instance_table(list: &HostList, live: &Live) -> Option<[u64; 2]> {
     if let Some(gpu) = &live.gpu
-        && let Some(res) = &gpu.slab.resource
+        && gpu.slab.resource.is_some()
     {
-        list.keep(res);
+        // The slab itself, once a list: it is carved again ([`Ring`]) only when no list
+        // holds it.
+        if list.first(Arc::as_ptr(&gpu.slab) as usize) {
+            list.hold(Box::new(gpu.slab.clone()));
+        }
         return Some([gpu.table_gpu, gpu.offsets_gpu]);
     }
     // Fallback when LiveSlab allocation failed: pack into per-list upload scratch.
@@ -2619,6 +2811,9 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             state.host_compute_lost();
             POS[X_COPIED].fetch_add(1, Ordering::Relaxed);
         }
+        // Not deferred to the next ray-tracing read or build: this layer is not told when the
+        // list closes, and title work after the copy (its own barriers, traces through views
+        // bound outside `structure`) may read the structure first.
         // SAFETY: an open list; targeted UAV barriers on the written AS (and positions pool if copied).
         unsafe {
             if copy_positions {
@@ -2764,23 +2959,199 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
 
 /// The host's sizes of `job` built in full (an update's scratch beside them), into
 /// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
-/// build sets later (transforms, decoded indices and positions, the instances) present.
+/// build sets later (transforms, decoded indices and positions, the instances) present
+/// ([`cached_prebuild`]: the descriptions are copied for the device only when it is asked).
 fn size_job(ready: &Ready, job: &mut Job) {
     let stand_in = ready.empty_gpu;
-    let mut geometries = job.geometries.clone();
-    for g in job.transforms.iter().map(|t| t.0) {
-        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
-    }
-    for g in job.decodes.iter().map(|d| d.0) {
-        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
-    }
-    for g in job.positions.iter().map(|p| p.0) {
-        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
-    }
+    let flags = job.flags & !0x20;
     let instances = if job.top && job.count > 0 { stand_in } else { 0 };
-    let inputs = host_inputs(job.top, job.flags & !0x20, job.count, &geometries, instances);
-    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
+    let forced = |g: usize| {
+        u8::from(job.transforms.iter().any(|t| t.0 == g)) * PRESENT_TRANSFORM
+            | u8::from(job.decodes.iter().any(|d| d.0 == g)) * PRESENT_INDICES
+            | u8::from(job.positions.iter().any(|p| p.0 == g)) * PRESENT_VERTICES
+    };
+    let info = cached_prebuild(job.top, flags, job.count, &job.geometries, instances != 0, forced, || {
+        let mut geometries = job.geometries.clone();
+        for g in job.transforms.iter().map(|t| t.0) {
+            geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
+        }
+        for g in job.decodes.iter().map(|d| d.0) {
+            geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
+        }
+        for g in job.positions.iter().map(|p| p.0) {
+            geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
+        }
+        let inputs = host_inputs(job.top, flags, job.count, &geometries, instances);
+        let mut info = PrebuildInfo::default();
+        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        info
+    });
+    job.info = info;
+}
+
+type PrebuildInfo = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO;
+
+/// A geometry's address the build sets later, present in its prebuild key whatever the
+/// description holds now ([`prebuild_key`]).
+const PRESENT_TRANSFORM: u8 = 1;
+const PRESENT_INDICES: u8 = 2;
+const PRESENT_VERTICES: u8 = 4;
+
+/// The words of a prebuild key: the level, flags, count and instances, then each geometry's.
+const PREBUILD_KEY_HEAD: usize = 4;
+const PREBUILD_KEY_GEOMETRY: usize = 11;
+/// The longest key kept (a bottom level of up to 46 geometries): larger inputs are asked of
+/// the device each time, so the cache's memory stays small.
+const PREBUILD_KEY_MOST: usize = 512;
+/// The prebuilds kept ([`Generations`]).
+const PREBUILT_MOST: usize = 4096;
+
+/// The key of the D3D12 prebuild of [`host_inputs`]`(top, flags, count, geometries, ..)` into
+/// `key`: everything of the inputs the device is given, and of each address only whether it
+/// is null (all D3D12's prebuild may look at); `instances`, whether a top level's is not,
+/// `forced` a geometry's [`PRESENT_TRANSFORM`], [`PRESENT_INDICES`], [`PRESENT_VERTICES`].
+/// False (no key) for inputs whose key would be longer than [`PREBUILD_KEY_MOST`].
+fn prebuild_key(
+    key: &mut Vec<u32>,
+    top: bool,
+    flags: u32,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    instances: bool,
+    forced: impl Fn(usize) -> u8,
+) -> bool {
+    key.clear();
+    if !top && PREBUILD_KEY_HEAD + geometries.len() * PREBUILD_KEY_GEOMETRY > PREBUILD_KEY_MOST {
+        return false;
+    }
+    // As `host_inputs` makes them: the flags the device is given, the count of descriptions.
+    let num = if top { count } else { geometries.len() as u32 };
+    key.extend_from_slice(&[u32::from(top), fast_trace_flags(top, flags), num, u32::from(top && instances)]);
+    if top {
+        return true;
+    }
+    for (g, d) in geometries.iter().enumerate() {
+        let present = forced(g);
+        key.extend_from_slice(&[d.Type.0 as u32, d.Flags.0 as u32]);
+        if d.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+            // SAFETY: `d.Type` is `D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES`.
+            let t = unsafe { d.Anonymous.Triangles };
+            let stride = t.VertexBuffer.StrideInBytes;
+            key.extend_from_slice(&[
+                t.IndexFormat.0 as u32,
+                t.VertexFormat.0 as u32,
+                t.IndexCount,
+                t.VertexCount,
+                stride as u32,
+                (stride >> 32) as u32,
+                u32::from(t.Transform3x4 != 0 || present & PRESENT_TRANSFORM != 0),
+                u32::from(t.IndexBuffer != 0 || present & PRESENT_INDICES != 0),
+                u32::from(t.VertexBuffer.StartAddress != 0 || present & PRESENT_VERTICES != 0),
+            ]);
+        } else {
+            // SAFETY: a description of another type is of AABBs.
+            let a = unsafe { d.Anonymous.AABBs };
+            let stride = a.AABBs.StrideInBytes;
+            key.extend_from_slice(&[
+                a.AABBCount as u32,
+                (a.AABBCount >> 32) as u32,
+                stride as u32,
+                (stride >> 32) as u32,
+                u32::from(a.AABBs.StartAddress != 0),
+                0,
+                0,
+                0,
+                0,
+            ]);
+        }
+    }
+    true
+}
+
+/// A map of at most `most` entries in two generations: entries go into the newer, which,
+/// once it holds half of `most`, becomes the older (the older before it let go); an entry
+/// found in the older is moved into the newer. What is used stays; what is not goes within
+/// two generations.
+struct Generations<V> {
+    now: HashMap<Box<[u32]>, V>,
+    before: HashMap<Box<[u32]>, V>,
+    half: usize,
+}
+
+impl<V: Copy> Generations<V> {
+    fn new(most: usize) -> Self {
+        Generations { now: HashMap::new(), before: HashMap::new(), half: (most / 2).max(1) }
+    }
+
+    fn get(&mut self, key: &[u32]) -> Option<V> {
+        if let Some(v) = self.now.get(key) {
+            return Some(*v);
+        }
+        let (k, v) = self.before.remove_entry(key)?;
+        self.put(k, v);
+        Some(v)
+    }
+
+    fn insert(&mut self, key: &[u32], v: V) {
+        if let Some(slot) = self.now.get_mut(key) {
+            *slot = v;
+            return;
+        }
+        let k = self.before.remove_entry(key).map_or_else(|| Box::from(key), |(k, _)| k);
+        self.put(k, v);
+    }
+
+    fn put(&mut self, k: Box<[u32]>, v: V) {
+        if self.now.len() >= self.half {
+            self.before = std::mem::take(&mut self.now);
+        }
+        self.now.insert(k, v);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.now.len() + self.before.len()
+    }
+}
+
+/// The device's prebuilds, by [`prebuild_key`]: the title's prebuild of a structure and the
+/// build's sizing of it ([`size_job`]) ask the same, and the title asks again for each build.
+static PREBUILT: Mutex<Option<Generations<PrebuildInfo>>> = Mutex::new(None);
+
+thread_local! {
+    /// A key being made ([`cached_prebuild`]), its memory kept.
+    static PREBUILD_KEY: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The prebuild of the inputs of [`prebuild_key`]`(top, flags, count, geometries,
+/// instances, forced)`: one made before, else `query`'s (the device's), kept.
+fn cached_prebuild(
+    top: bool,
+    flags: u32,
+    count: u32,
+    geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
+    instances: bool,
+    forced: impl Fn(usize) -> u8,
+    query: impl FnOnce() -> PrebuildInfo,
+) -> PrebuildInfo {
+    PREBUILD_KEY.with(|key| {
+        let mut key = key.borrow_mut();
+        if !prebuild_key(&mut key, top, flags, count, geometries, instances, forced) {
+            return query();
+        }
+        let kept = PREBUILT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|c| c.get(key.as_slice()));
+        if let Some(info) = kept {
+            return info;
+        }
+        let info = query();
+        PREBUILT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(|| Generations::new(PREBUILT_MOST))
+            .insert(key.as_slice(), info);
+        info
+    })
 }
 
 thread_local! {
@@ -3049,10 +3420,13 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
-        let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
-        unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = cached_prebuild(h.top, h.flags, h.count, &geometries, instances != 0, |_| 0, || {
+            let inputs = host_inputs(h.top, h.flags, h.count, &geometries, instances);
+            let mut info = PrebuildInfo::default();
+            // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+            unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            info
+        });
         Ok((h.top, h.top.then_some(h.count), info))
     });
     match sized {
@@ -3399,13 +3773,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut written: Vec<ID3D12Resource> = Vec::new();
     let mut instances_prepared = InstanceBatch::default();
     if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
+        && let Some(out) = reusable(l, Reuse::Decoded, decoded)
     {
         // The decoders can read title shader writes, just like the builds.
         // SAFETY: an open list and a live buffer.
         let base = unsafe {
-            // Scoped to the decoded-inputs buffer the passes below write.
-            l.list.ResourceBarrier(&[resource_uav_barrier(&out)]);
+            // Scoped to the decoded-inputs buffer the passes below write: from the common
+            // state a reusable buffer is in ([`reusable`]) to unordered access.
+            l.list.ResourceBarrier(&[transition(&out, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
             out.GetGPUVirtualAddress()
         };
         let mut at = 0u64;
@@ -3465,6 +3840,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     let mut table_upload = None;
     let mut bound_table = None;
+    // The call's instances, one reusable buffer for every top level of it (each its range on
+    // 256 bytes), taken at the first that needs it: (buffer, its address, bytes handed out),
+    // or whether it could not be.
+    let instance_bytes: u64 =
+        jobs.iter().filter(|j| j.instances.is_some()).map(|j| (u64::from(j.count) * 64).next_multiple_of(256)).sum();
+    let mut instance_out: Option<(ID3D12Resource, u64, u64)> = None;
+    let mut instance_none = false;
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3476,8 +3858,26 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
+        if instance_out.is_none() && !instance_none {
+            match reusable(l, Reuse::Instances, instance_bytes) {
+                Some(made) => {
+                    // SAFETY: an open list and a live buffer, from the common state a reusable
+                    // buffer is in ([`reusable`]) to the unordered access the passes write in.
+                    let gpu = unsafe {
+                        l.list.ResourceBarrier(&[transition(
+                            &made,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        made.GetGPUVirtualAddress()
+                    };
+                    written.push(made.clone());
+                    instance_out = Some((made, gpu, 0));
+                }
+                None => instance_none = true,
+            }
+        }
+        let Some((out, out_base, out_used)) = instance_out.as_mut() else {
             continue;
         };
         let live = live();
@@ -3493,8 +3893,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, &live.table, &live.offsets);
         let array_gpu = ready.copies.gpu + array.at;
-        // SAFETY: a live buffer.
-        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+        // This top level's range of the call's instances buffer.
+        let out_gpu = *out_base + *out_used;
+        *out_used += (u64::from(job.count) * 64).next_multiple_of(256);
+        debug_assert!(*out_used <= instance_bytes);
+        let out: &ID3D12Resource = out;
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, live.entries, bias, 0];
@@ -3518,7 +3921,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // Scoped to this dispatch's writes: the pool instance array, the
                 // instances buffer, and (bound on the first dispatch) the counts.
                 InstanceWait::PriorWork => {
-                    l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &out, &ready.counts]))
+                    l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, out, &ready.counts]))
                 }
                 InstanceWait::SameArray => l.list.ResourceBarrier(&[pool_uav_barrier(&ready.copies._pool)]),
             }
@@ -3527,7 +3930,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
         tables.push((k, (out_gpu, live.holds.clone(), live.ranges.clone())));
-        written.push(out);
     }
     if !written.is_empty() {
         let barriers: Vec<_> = written
@@ -3836,7 +4238,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = reusable(l, Reuse::Scratch, scratch_len) else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
@@ -3856,10 +4258,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
     let mut before = Vec::new();
+    if let Some(scratch) = &scratch {
+        // The layer's scratch, from the common state a reusable buffer is in
+        // ([`reusable`]) to the unordered access the builds use it in.
+        before.push(transition(scratch, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+    }
     if !passes {
-        // Scoped to the destination resources the builds write (and to the
-        // layer's scratch, when it is ours); global only if none is known.
-        before.extend(uav_barriers_or_global(build_resources.iter().chain(scratch.iter())));
+        // Scoped to the destination resources the builds write; global only if
+        // none is known.
+        before.extend(uav_barriers_or_global(build_resources.iter()));
     }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -6331,5 +6738,169 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
+    }
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+
+    fn triangles(stride: u64, ib: u64, transform: u64) -> D3D12_RAYTRACING_GEOMETRY_DESC {
+        D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(1),
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: transform,
+                    IndexFormat: DXGI_FORMAT_R16_UINT,
+                    VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+                    IndexCount: 30,
+                    VertexCount: 12,
+                    IndexBuffer: ib,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE { StartAddress: 0x1000, StrideInBytes: stride },
+                },
+            },
+        }
+    }
+
+    fn key(top: bool, flags: u32, count: u32, g: &[D3D12_RAYTRACING_GEOMETRY_DESC], forced: impl Fn(usize) -> u8) -> Option<Vec<u32>> {
+        let mut k = Vec::new();
+        prebuild_key(&mut k, top, flags, count, g, top, forced).then_some(k)
+    }
+
+    #[test]
+    fn prebuild_key_forced_addresses_match_the_substituted_descriptions() {
+        // A geometry whose transform and index buffer the build sets later keys as the
+        // descriptions `size_job` gives the device, with stand-in addresses there.
+        let later = [triangles(12, 0, 0), triangles(12, 0x2000, 0)];
+        let substituted = [triangles(12, 0x9000, 0x9000), triangles(12, 0x2000, 0)];
+        let forced = |g: usize| if g == 0 { PRESENT_TRANSFORM | PRESENT_INDICES } else { 0 };
+        assert_eq!(key(false, 0x4, 2, &later, forced), key(false, 0x4, 2, &substituted, |_| 0));
+        assert_ne!(key(false, 0x4, 2, &later, |_| 0), key(false, 0x4, 2, &substituted, |_| 0));
+    }
+
+    #[test]
+    fn prebuild_key_separates_stride_flags_counts_and_presence() {
+        let base = key(false, 0x4, 1, &[triangles(12, 0x2000, 0)], |_| 0).unwrap();
+        assert_ne!(base, key(false, 0x4, 1, &[triangles(16, 0x2000, 0)], |_| 0).unwrap(), "stride");
+        assert_ne!(base, key(false, 0x4 | 0x20, 1, &[triangles(12, 0x2000, 0)], |_| 0).unwrap(), "flags");
+        assert_ne!(base, key(false, 0x4, 1, &[triangles(12, 0, 0)], |_| 0).unwrap(), "index buffer");
+        assert_ne!(base, key(false, 0x4, 1, &[triangles(12, 0x2000, 0x10)], |_| 0).unwrap(), "transform");
+        assert_eq!(base, key(false, 0x4, 1, &[triangles(12, 0x5000, 0)], |_| 0).unwrap(), "only presence");
+        let mut more = triangles(12, 0x2000, 0);
+        // SAFETY: a triangle description.
+        unsafe { more.Anonymous.Triangles.IndexCount += 3 };
+        assert_ne!(base, key(false, 0x4, 1, &[more], |_| 0).unwrap(), "index count");
+        // A top level keys its count and flags, not descriptions.
+        assert_ne!(key(true, 0x4, 10, &[], |_| 0), key(true, 0x4, 11, &[], |_| 0));
+        assert_ne!(key(true, 0x4, 10, &[], |_| 0), key(false, 0x4, 10, &[], |_| 0));
+    }
+
+    #[test]
+    fn prebuild_key_refuses_inputs_longer_than_kept() {
+        let most = (PREBUILD_KEY_MOST - PREBUILD_KEY_HEAD) / PREBUILD_KEY_GEOMETRY;
+        let fits = vec![triangles(12, 0x2000, 0); most];
+        let k = key(false, 0, most as u32, &fits, |_| 0).expect("fits");
+        assert_eq!(k.len(), PREBUILD_KEY_HEAD + most * PREBUILD_KEY_GEOMETRY);
+        assert!(k.len() <= PREBUILD_KEY_MOST);
+        let over = vec![triangles(12, 0x2000, 0); most + 1];
+        assert!(key(false, 0, most as u32 + 1, &over, |_| 0).is_none());
+    }
+
+    #[test]
+    fn generations_stay_bounded_and_keep_what_is_used() {
+        let mut g = Generations::<u64>::new(8);
+        for i in 0..1000u32 {
+            g.insert(&[i], u64::from(i));
+            // The hot entry, used after every insert, is never let go.
+            if i > 0 {
+                assert_eq!(g.get(&[0]), Some(0), "at {i}");
+            }
+            assert!(g.len() <= 8, "{} entries", g.len());
+        }
+        // Cold entries go within two generations.
+        assert_eq!(g.get(&[1]), None);
+        assert_eq!(g.get(&[999]), Some(999));
+        // An insert of a kept key replaces its value without a second entry.
+        let before = g.len();
+        g.insert(&[999], 7);
+        assert_eq!(g.get(&[999]), Some(7));
+        assert_eq!(g.len(), before);
+    }
+
+    #[test]
+    fn reuse_capacity_rounds_to_reusable_sizes() {
+        assert_eq!(reuse_capacity(1), 64 << 10);
+        assert_eq!(reuse_capacity((64 << 10) + 1), 128 << 10);
+        assert_eq!(reuse_capacity(20 << 20), HEAP_MOST);
+        assert_eq!(reuse_capacity(HEAP_MOST), HEAP_MOST);
+        assert_eq!(reuse_capacity(HEAP_MOST + 1), 40 << 20);
+        for len in [1u64, 300, 70_000, 9 << 20, 33 << 20, 100 << 20] {
+            assert!(reuse_capacity(len) >= len);
+        }
+    }
+
+    #[test]
+    fn spares_take_the_smallest_finished_fit_and_evict_the_smallest() {
+        let mut s = Spares::<u32>::new(3, 1000);
+        assert!(s.give(100, 5, 1).is_empty());
+        assert!(s.give(400, 5, 2).is_empty());
+        assert!(s.give(200, 9, 3).is_empty());
+        // Not before the submissions running when it was given back have run.
+        assert_eq!(s.take(150, 8), Some((400, 2)));
+        assert!(s.give(400, 5, 2).is_empty());
+        assert_eq!(s.take(150, 9), Some((200, 3)));
+        assert_eq!(s.take(500, 100), None);
+        // Over the count: the smallest goes.
+        assert!(s.give(200, 9, 3).is_empty());
+        assert_eq!(s.give(300, 9, 4), vec![1]);
+        // Over the bytes: the smallest go (200 for the count, then 300 and 400 for the
+        // bytes), but one buffer larger than them all stays.
+        assert_eq!(s.give(800, 9, 5), vec![3, 4, 2]);
+        assert_eq!(s.give(5000, 9, 6), vec![5]);
+        assert_eq!(s.kept.len(), 1);
+        assert_eq!(s.take(10, 9), Some((5000, 6)));
+    }
+
+    #[test]
+    fn ring_carves_then_reuses_only_slabs_held_by_none_after_they_ran() {
+        let cap = |s: &u64| *s;
+        let held = |r: &Ring<u64>| r.slots[r.cur].as_ref().unwrap().0.clone();
+        let mut r = Ring::<u64>::new();
+        assert!(r.carve(10, cap, 0, 0).is_none());
+        assert!(r.install(Arc::new(100), 60).is_none());
+        // (each slab held as a snapshot or a list holds it)
+        let a = held(&r);
+        // Bump carving in the current slab.
+        let (s, at) = r.carve(30, cap, 0, 0).unwrap();
+        assert!(Arc::ptr_eq(&s, &a) && at == 60);
+        drop(s);
+        // Full, and held: a new slab is made.
+        assert!(r.carve(30, cap, 0, 0).is_none());
+        assert!(r.install(Arc::new(100), 30).is_none());
+        let b = held(&r);
+        assert!(r.carve(80, cap, 0, 0).is_none());
+        assert!(r.install(Arc::new(100), 80).is_none());
+        let c = held(&r);
+        // Every slot is used; `a` let go while submission 7 runs and 5 has finished.
+        drop(a);
+        assert!(r.carve(50, cap, 7, 5).is_none(), "first seen free while submission 7 runs");
+        assert!(r.carve(50, cap, 9, 6).is_none(), "submission 7 has not run");
+        let (a2, at) = r.carve(50, cap, 9, 7).expect("reused once it has run");
+        assert_eq!((*a2, at), (100, 0));
+        let (s, at) = r.carve(20, cap, 9, 7).unwrap();
+        assert!(Arc::ptr_eq(&s, &a2) && at == 50);
+        drop(s);
+        // Every slab held: none is carved again, and the oldest makes way for a new one.
+        assert!(r.carve(60, cap, 9, 9).is_none());
+        let gone = r.install(Arc::new(200), 60).expect("the oldest");
+        assert!(Arc::ptr_eq(&gone, &b));
+        assert_eq!(*held(&r), 200);
+        // A slab held by the ring alone makes way before one still held.
+        drop(c);
+        assert!(r.carve(500, cap, 9, 9).is_none(), "none large enough");
+        let gone = r.install(Arc::new(600), 500).unwrap();
+        assert_eq!((*gone, Arc::strong_count(&gone)), (100, 1));
+        drop(a2);
     }
 }

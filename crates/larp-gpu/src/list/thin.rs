@@ -572,12 +572,15 @@ impl Recording {
                         };
                         self.done.store(true, Release);
                         drop(inner);
+                        // The threads waiting in `submitted` first: the
+                        // streams and references let go below are no
+                        // concern of theirs (the translation is done).
+                        if wake {
+                            self.moved.notify_all();
+                        }
                         give_back(kept);
                         if !refs.is_empty() {
                             release_refs(refs);
-                        }
-                        if wake {
-                            self.moved.notify_all();
                         }
                         let Some(next_chunk) = next_chunk else {
                             return;

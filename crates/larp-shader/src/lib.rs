@@ -99,6 +99,7 @@ pub fn sources() -> &'static [&'static str] {
 /// ([`emit::with_postfx_strips`]).
 pub const SWITCHES: &[&str] = &[
     "LARP_CLASSIFIER_UINT",
+    "LARP_EXCHANGE_PINGPONG",
     "LARP_F16_NATIVE",
     "LARP_INTERP_HIGH_HALF",
     "LARP_LOOP_REPORT",

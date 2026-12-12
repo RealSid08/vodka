@@ -3,7 +3,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::object::{self, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
@@ -233,6 +233,44 @@ pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usi
     }
 }
 
+/// How many times any fence has moved ([`set`]), wrapping: what a title's
+/// poll of fence memory (`crate::framewaits`) waits on in place of
+/// `Sleep`, as no one fence's memory is known to be the one it reads.
+static FENCE_EPOCH: AtomicU32 = AtomicU32::new(0);
+/// Threads in [`wait_epoch`]: a move wakes them only when there are some.
+static FENCE_WAITERS: AtomicU32 = AtomicU32::new(0);
+
+/// The count of fence moves now, for [`wait_epoch`].
+#[inline]
+pub fn epoch() -> u32 {
+    FENCE_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Waits until some fence moved after [`epoch`] read `seen`, or at most
+/// `timeout_ms` (a moment if address waits are unavailable): whether one
+/// moved.
+pub fn wait_epoch(seen: u32, timeout_ms: u32) -> bool {
+    // Counted before the look (and the move counted before its look at the
+    // waiters, [`set`]): a move either is seen here or wakes this wait.
+    FENCE_WAITERS.fetch_add(1, Ordering::SeqCst);
+    if FENCE_EPOCH.load(Ordering::SeqCst) == seen {
+        // SAFETY: both are live, aligned 4-byte values for the call.
+        unsafe {
+            wait_on_address((&raw const FENCE_EPOCH).cast(), (&raw const seen).cast(), 4, timeout_ms);
+        }
+    }
+    FENCE_WAITERS.fetch_sub(1, Ordering::SeqCst);
+    FENCE_EPOCH.load(Ordering::SeqCst) != seen
+}
+
+/// A fence moved: [`FENCE_EPOCH`] counts it and wakes its waiters.
+fn epoch_moved() {
+    FENCE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    if FENCE_WAITERS.load(Ordering::SeqCst) > 0 {
+        wake_address((&raw const FENCE_EPOCH).cast());
+    }
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         FENCE,
@@ -398,6 +436,11 @@ pub(crate) fn set(this: This, value: u64) {
         // waiter registered after the rewind.
         fence.value.store(value, Ordering::Release);
         wake_address((&raw const fence.value).cast());
+        // Counted right after the value is published (a title's poll of
+        // fence memory reads it at once): its polls waiting on the count
+        // wake (`crate::framewaits`), and a pass that saw the value sees
+        // the count moved too.
+        epoch_moved();
         {
             let list = waiters.as_mut().unwrap();
             if !list.is_empty() {

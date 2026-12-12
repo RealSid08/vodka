@@ -160,16 +160,35 @@ fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
     (v.is_finite() && (min..=max).contains(&v)).then_some(v)
 }
 
+/// `LARP_UPSCALER_SCALE`: one of the option's modes by its name (any case,
+/// its words apart, joined, or with `_` or `-` between them: `quality`,
+/// `ultra_quality`, `Ultra Performance`; `dlaa` is `native`), giving that
+/// mode's own scale, or the scale itself, 0.33 to 1.
+fn parse_upscaler_scale(s: &Setting, text: &str) -> Option<f64> {
+    let letters = |t: &str| {
+        t.chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect::<String>()
+    };
+    let t = text.trim();
+    let name = match letters(t) {
+        name if name == "dlaa" => "native".to_owned(),
+        name => name,
+    };
+    // (A number's letters are its digits, which no mode's name is.)
+    if let Some(c) = s.choices.iter().find(|c| letters(c.text) == name) {
+        return Some(c.value);
+    }
+    t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v))
+}
+
 /// The environment's value for `s`, if a variable fixes it.
 fn env(s: &Setting) -> Option<(String, f64)> {
     let var = s.env?;
     let text = std::env::var(var).ok()?;
     let value = match s.target {
-        Target::UpscalerScale => text
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => parse_upscaler_scale(s, &text),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -1097,6 +1116,44 @@ fn thread() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_upscaler_scale_takes_mode_names_and_numbers() {
+        let s = SETTINGS
+            .iter()
+            .find(|d| d.target == Target::UpscalerScale)
+            .unwrap();
+        assert_eq!(s.env, Some("LARP_UPSCALER_SCALE"));
+        let scale = |text: &str| parse_upscaler_scale(s, text);
+        let close = |text: &str, want: f64| {
+            let got = scale(text).unwrap_or_else(|| panic!("{text:?} is not taken"));
+            assert!((got - want).abs() < 1e-3, "{text:?}: {got}, not {want}");
+        };
+        // The modes by name, in any case and with any of the separators.
+        for (names, want) in [
+            (&["native", "Native", "dlaa", "DLAA"][..], 1.0),
+            (&["ultra quality", "ultra_quality", "ultra-quality", "UltraQuality"][..], 0.77),
+            (&["quality", " Quality "][..], 0.667),
+            (&["balanced", "BALANCED"][..], 0.58),
+            (&["performance", "Performance"][..], 0.5),
+            (&["ultra performance", "ultra_performance", "ULTRA-PERFORMANCE"][..], 0.333),
+        ] {
+            for &name in names {
+                close(name, want);
+            }
+        }
+        // A name gives its mode's own scale, which the menu shows by name.
+        assert_eq!(scale("quality"), Some(2.0 / 3.0));
+        assert_eq!(scale("ultra_performance"), Some(1.0 / 3.0));
+        // The scale itself, as before, held to 0.33 to 1.
+        close("0.5", 0.5);
+        close(" 0.667 ", 0.667);
+        close("1", 1.0);
+        close("0.33", 0.33);
+        for refused in ["", "0", "0.2", "1.5", "-0.5", "NaN", "inf", "fast", "ultra", "quality mode", "50%"] {
+            assert_eq!(scale(refused), None, "{refused:?}");
+        }
+    }
 
     #[test]
     fn the_output_settles_once_and_a_fallback_holds_at_later_applies() {

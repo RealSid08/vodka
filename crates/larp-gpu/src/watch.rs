@@ -541,8 +541,8 @@ fn trim_found(found: &mut Vec<usize>, stale: &mut u32) {
 /// Ranges of one submission closer than this are asked about together:
 /// walking the pages between them costs less than another kernel call (a
 /// call that resets written pages costs 30-70 microseconds whatever the
-/// range).
-const AHEAD_GAP: usize = (8 << 20) / PAGE;
+/// range). Never across a reservation's border ([`ask_ahead_ranges`]).
+const AHEAD_GAP: usize = (1 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
 
@@ -597,10 +597,16 @@ fn ask_ahead_ranges(ranges: &[(usize, usize)], allow_singletons: bool) -> Vec<(u
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
+        // A run that crosses into another reservation fails its asking
+        // (one allocation per asking) and is asked again by halves: a run
+        // ends at the border of the reservation its first piece is in.
+        // (In no reservation the layer was told of: no border.)
+        let border = crate::regions::reservation_span(first * PAGE).map_or(usize::MAX, |(_, end)| end / PAGE);
         let mut k = i + 1;
         while k < pieces.len()
             && pieces[k].0 <= last + AHEAD_GAP
             && last.max(pieces[k].1) - first <= AHEAD_MAX
+            && pieces[k].1 <= border
         {
             last = last.max(pieces[k].1);
             k += 1;
@@ -820,13 +826,71 @@ fn query_write_watch_locked(
     Some(pages)
 }
 
+/// Page ranges `(first, last)` whose asking failed ([`ask_kernel`]): not
+/// write-watched memory of one reservation, which stays so until title
+/// memory is mapped again ([`title_memory_remapped`]) or the title reserves
+/// more (`crate::regions::told`), when they are forgotten.
+struct FailedAsks {
+    /// The [`failed_asks_epoch`] the ranges failed in.
+    epoch: (u64, u64),
+    ranges: BTreeSet<(usize, usize)>,
+}
+static FAILED_ASKS: Mutex<FailedAsks> = Mutex::new(FailedAsks { epoch: (0, 0), ranges: BTreeSet::new() });
+/// Whether [`FAILED_ASKS`] holds any range: no lock for the common case.
+static ANY_FAILED_ASK: AtomicBool = AtomicBool::new(false);
+/// Times title memory was mapped again ([`title_memory_remapped`]).
+static FAILED_REMAPS: AtomicU64 = AtomicU64::new(0);
+/// The most failed ranges kept; past it they are all forgotten.
+const FAILED_ASKS_MOST: usize = 4096;
+
+/// What a failed asking holds for: the reservations told and the times
+/// title memory was mapped again, so far.
+fn failed_asks_epoch() -> (u64, u64) {
+    (crate::regions::told(), FAILED_REMAPS.load(Ordering::Acquire))
+}
+
+/// Whether the asking of `(first, last)` failed in `epoch` (now's).
+fn failed_before(first: usize, last: usize, epoch: (u64, u64)) -> bool {
+    if !ANY_FAILED_ASK.load(Ordering::Acquire) {
+        return false;
+    }
+    let failed = FAILED_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+    failed.epoch == epoch && failed.ranges.contains(&(first, last))
+}
+
+/// The asking of `(first, last)`, made in `epoch` (taken before it), failed.
+fn note_failed(first: usize, last: usize, epoch: (u64, u64)) {
+    let mut failed = FAILED_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+    if failed.epoch != epoch {
+        // A failure of an older epoch says nothing now; of a newer one,
+        // the older ranges say nothing.
+        if epoch.0 <= failed.epoch.0 && epoch.1 <= failed.epoch.1 {
+            return;
+        }
+        failed.ranges.clear();
+        failed.epoch = epoch;
+    }
+    if failed.ranges.len() >= FAILED_ASKS_MOST {
+        failed.ranges.clear();
+    }
+    failed.ranges.insert((first, last));
+    ANY_FAILED_ASK.store(true, Ordering::Release);
+}
+
 /// Asks the kernel for the written pages of pages `[first, last)` and notes
 /// them in the journal. Returns false if the range is not write-watched
-/// memory of one reservation.
+/// memory of one reservation (known from a failed asking before, with no
+/// kernel call: [`failed_before`]).
 fn ask_kernel(first: usize, last: usize) -> bool {
+    let epoch = failed_asks_epoch();
+    if failed_before(first, last, epoch) {
+        return false;
+    }
     let _zone = larp_tracy::zone!("write watch: GetWriteWatch over the asked run");
     let ww = lock_write_watch(first * PAGE, last * PAGE);
     let Some(pages) = query_write_watch_locked(first, last, 0) else {
+        drop(ww);
+        note_failed(first, last, epoch);
         return false;
     };
     if !pages.is_empty() {
@@ -2860,6 +2924,8 @@ pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
 /// shows is new and read-write, so it is no longer guarded (nor known
 /// unmapped).
 pub fn title_memory_remapped(at: usize, len: usize) {
+    // Every failed asking may succeed now ([`FAILED_ASKS`]).
+    FAILED_REMAPS.fetch_add(1, Ordering::AcqRel);
     crate::finals::remapped(at, len);
     #[cfg(feature = "diagnostics")]
     let _counted = crate::vmcalls::remapped(len);

@@ -335,6 +335,19 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        // Released once made unasked and retained since ([`RETAINED`]): a
+        // worker or title thread that took it after a first ask
+        // ([`adopt_retained`] found it queued) has it without the driver.
+        if self.warmed.load(Ordering::Relaxed)
+            && let Some(p) = take_retained(&self.key)
+        {
+            KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+            RETAINED_HITS.fetch_add(1, Ordering::Relaxed);
+            let _ = self.made.set(Some(p));
+            std::sync::atomic::fence(Ordering::SeqCst);
+            notify_done();
+            return;
+        }
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -408,15 +421,28 @@ impl Pending {
             return;
         };
         let compute = made.is_some() && self.computes();
+        let mut made = made;
+        // Pipelines evicted from the retained ones ([`RETAINED`]), released
+        // after the queue's lock.
+        let mut evicted = Vec::new();
         let keep = made.is_none() || compute || keep_preload || {
+            // Read before the queue's lock: a system call.
+            let room = retained_cap() > 0 && retention_headroom_ok();
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
                 self.warmed.store(true, Ordering::Relaxed);
                 self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+                // Kept among the most recent instead of released, under the
+                // queue's lock so a first ask after this choice finds it
+                // ([`adopt_retained`]).
+                if let Some(p) = made.take() {
+                    made = retain(&self.key, p, room, &mut evicted);
+                }
             }
             asked
         };
+        drop(evicted);
         if keep {
             let kept = if compute {
                 &KEPT_COMPUTE
@@ -432,7 +458,10 @@ impl Pending {
             // can never miss a wakeup.
             std::sync::atomic::fence(Ordering::SeqCst);
         } else {
-            RELEASED.fetch_add(1, Ordering::Relaxed);
+            // `None` here when it was retained ([`retain`]).
+            if made.is_some() {
+                RELEASED.fetch_add(1, Ordering::Relaxed);
+            }
             drop(made);
         }
         notify_done();
@@ -627,6 +656,147 @@ static KEPT_PRELOADED: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
+/// A graphics pipeline made while nothing asked for it, kept instead of
+/// released ([`Pending::make`]) so its first draw finds it made
+/// ([`adopt_retained`]) instead of making it again from its blob on the
+/// thread that asks.
+struct Retained {
+    key: String,
+    made: HostPipeline,
+}
+
+// SAFETY: D3D12 objects are free-threaded (as for `Pending`).
+unsafe impl Send for Retained {}
+
+/// The retained pipelines, oldest first. Bounded by [`retained_cap`] and by
+/// memory: whenever free physical RAM or commit headroom is under the
+/// 4 GiB floor of unseen preloads ([`PRELOAD_UNSEEN_FLOOR_BYTES`]) the
+/// oldest are released ([`retain`], [`trim_retained`]) and none is added,
+/// so a 16 GB machine keeps only what it has room for.
+static RETAINED: Mutex<VecDeque<Retained>> = Mutex::new(VecDeque::new());
+/// Pipelines retained, found again by a first ask, and evicted.
+static RETAINED_IN: AtomicU64 = AtomicU64::new(0);
+static RETAINED_HITS: AtomicU64 = AtomicU64::new(0);
+static RETAINED_EVICTED: AtomicU64 = AtomicU64::new(0);
+
+/// The most retained pipelines at once: `LARP_RETAINED_PIPELINES` (0 turns
+/// retention off), 4,096 by default (some 500 MB of driver memory at the
+/// 125 KB a pipeline held in one run, 11.7 GB for 95,000).
+fn retained_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("LARP_RETAINED_PIPELINES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(4096)
+    })
+}
+
+/// Whether memory has room for another retained pipeline: both free
+/// physical RAM and commit headroom at or above the 4 GiB floor (not known:
+/// room).
+fn retention_headroom_ok() -> bool {
+    headroom_allows_preload(avail_memory_headroom(), PRELOAD_UNSEEN_FLOOR_BYTES)
+}
+
+/// How many of the oldest to release at once under memory pressure: a
+/// quarter of those held, at least 16.
+fn retained_evict_batch(held: usize) -> usize {
+    (held / 4).max(16).min(held)
+}
+
+/// Keeps `made` (of the pipeline with `key`) among the most recent, under
+/// the queue's lock: releases the oldest past [`retained_cap`], and with no
+/// memory `room` a batch of the oldest and not `made` itself, which is given
+/// back. The released go to `evicted`, to be dropped after the lock.
+fn retain(key: &str, made: HostPipeline, room: bool, evicted: &mut Vec<Retained>) -> Option<HostPipeline> {
+    let cap = retained_cap();
+    let mut retained = RETAINED.lock().unwrap_or_else(|e| e.into_inner());
+    if !room || cap == 0 {
+        let n = retained_evict_batch(retained.len());
+        evicted.extend(retained.drain(..n));
+        RETAINED_EVICTED.fetch_add(n as u64, Ordering::Relaxed);
+        return Some(made);
+    }
+    while retained.len() >= cap {
+        let Some(old) = retained.pop_front() else { break };
+        evicted.push(old);
+        RETAINED_EVICTED.fetch_add(1, Ordering::Relaxed);
+    }
+    retained.push_back(Retained { key: key.to_owned(), made });
+    RETAINED_IN.fetch_add(1, Ordering::Relaxed);
+    None
+}
+
+/// The retained pipeline with `key`, taken out.
+fn take_retained(key: &str) -> Option<HostPipeline> {
+    let mut retained = RETAINED.lock().unwrap_or_else(|e| e.into_inner());
+    if retained.is_empty() {
+        return None;
+    }
+    // Newest first: a pipeline is mostly asked for soon after it is made.
+    let at = retained.iter().rposition(|r| r.key == key)?;
+    retained.remove(at).map(|r| r.made)
+}
+
+/// A first ask for `p` ([`ready`]), made once and retained since: `p` is
+/// made with it, at once, if no maker has it in hand. Whether `p` is made.
+fn adopt_retained(p: &Pending) -> bool {
+    let queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if p.made.get().is_some() {
+        return true;
+    }
+    // Queued or being made: [`Pending::make`] takes it from the retained.
+    if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED {
+        return false;
+    }
+    let Some(made) = take_retained(&p.key) else {
+        return false;
+    };
+    p.queue_state.store(MAKING, Ordering::Relaxed);
+    let _ = p.made.set(Some(made));
+    drop(queue);
+    KEPT_FOR_DRAWS.fetch_add(1, Ordering::Relaxed);
+    RETAINED_HITS.fetch_add(1, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    notify_done();
+    true
+}
+
+/// Releases the oldest retained pipelines while memory is under the floor
+/// ([`retention_headroom_ok`]); the progress thread's, about once a second,
+/// so pressure from elsewhere releases them too.
+fn trim_retained() {
+    if RETAINED.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let mut released = 0usize;
+    // A few batches at most: the driver's memory comes back as each is released.
+    for _ in 0..8 {
+        if retention_headroom_ok() {
+            break;
+        }
+        let batch: Vec<Retained> = {
+            let mut retained = RETAINED.lock().unwrap_or_else(|e| e.into_inner());
+            let n = retained_evict_batch(retained.len());
+            retained.drain(..n).collect()
+        };
+        if batch.is_empty() {
+            break;
+        }
+        released += batch.len();
+        drop(batch);
+    }
+    if released > 0 {
+        RETAINED_EVICTED.fetch_add(released as u64, Ordering::Relaxed);
+        tracing::debug!(
+            released,
+            left = RETAINED.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            "pipelines: retained graphics pipelines released at the 4 GiB memory floor"
+        );
+    }
+}
+
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 /// Active waiters sleeping on [`DONE`], updated with `SeqCst` so
@@ -700,6 +870,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
         }
+    }
+    // Made unasked and retained since: no maker needed.
+    if p.warmed.load(Ordering::Relaxed) && adopt_retained(p) {
+        return p.made.get()?.as_ref();
     }
     start(p, REQUESTED);
     if p.shaders.iter().any(|shader| shader.cull) {
@@ -1434,7 +1608,7 @@ pub fn wait_until_all_made() {
     }
     AT_PHASES.store(false, Ordering::Relaxed);
     sync_driver_compiler_priority(false);
-    super::shed_dxil();
+    super::shed_dxil_in_background();
     tracing::info!(
         queued_at_its_start = waiting,
         ms = began.elapsed().as_millis() as u64,
@@ -1480,8 +1654,13 @@ fn progress() {
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64)> = None;
+        let mut ticks = 0u64;
         loop {
             std::thread::sleep(Duration::from_millis(250));
+            ticks += 1;
+            if ticks.is_multiple_of(4) {
+                trim_retained();
+            }
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -1501,7 +1680,7 @@ fn progress() {
                         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
-                    super::shed_dxil();
+                    super::shed_dxil_in_background();
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -2308,7 +2487,7 @@ fn say_drained() {
     use super::blobs::{LOADED, MADE};
     let peak = PEAK.swap(0, Ordering::Relaxed);
     if peak >= 10 {
-        super::shed_dxil();
+        super::shed_dxil_in_background();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -2318,6 +2497,9 @@ fn say_drained() {
             preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
+            retained_unasked = RETAINED_IN.load(Ordering::Relaxed),
+            retained_found_by_draws = RETAINED_HITS.load(Ordering::Relaxed),
+            retained_evicted = RETAINED_EVICTED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),

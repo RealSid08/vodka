@@ -1350,6 +1350,90 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     }
     publish_exec_read(&EXEC_READ_FAST, &regions);
     publish_graphics_heap(&GRAPHICS_HEAP_FAST, &regions);
+    // Made again from the new table on the next asking (under `REGIONS`,
+    // so no snapshot made from the old table is published after this).
+    *SPANS.write().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// [`reservation_span`]'s snapshot of the table: sorted, disjoint spans,
+/// each the part of one reservation no smaller reservation inside it
+/// covers. `None` until asked after a change ([`reserved`]).
+static SPANS: RwLock<Option<std::sync::Arc<[(usize, usize)]>>> = RwLock::new(None);
+
+/// The span `[start, end)` around `address` that belongs to the same
+/// reservation as it (the smallest that holds it, as everywhere here): the
+/// reservation's range, cut where smaller reservations lie inside it (the
+/// parts of a placeholder the title split, each its own allocation).
+/// `None` if no reservation holds `address`. A sorted snapshot of the
+/// table, made once per change of it, searched by halves.
+pub(crate) fn reservation_span(address: usize) -> Option<(usize, usize)> {
+    let snapshot = SPANS.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let spans = match snapshot {
+        Some(spans) => spans,
+        None => {
+            let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+            let bounds: Vec<(usize, usize)> = regions.iter().map(|r| (r.base, r.base.saturating_add(r.len))).collect();
+            let spans: std::sync::Arc<[(usize, usize)]> = spans_of(&bounds).into();
+            // Published while the table is still read-locked: a change
+            // waits, and clears this after.
+            *SPANS.write().unwrap_or_else(|e| e.into_inner()) = Some(spans.clone());
+            spans
+        }
+    };
+    span_at(&spans, address)
+}
+
+/// The spans of reservations `bounds` (`[start, end)`, any order, nested
+/// or not): per run of addresses, the smallest reservation that holds it
+/// (the first-told of equal ones), runs of the same one beside each other
+/// joined. Sorted and disjoint.
+fn spans_of(bounds: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    use std::collections::BTreeSet;
+    let mut events: Vec<(usize, bool, usize)> = Vec::with_capacity(bounds.len() * 2);
+    for (i, &(start, end)) in bounds.iter().enumerate() {
+        if start < end {
+            // Ends sort before starts at the same address.
+            events.push((start, true, i));
+            events.push((end, false, i));
+        }
+    }
+    events.sort_unstable();
+    // Open reservations by (length, index): the first is the smallest.
+    let mut open: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut owner_of_last: Option<usize> = None;
+    let mut k = 0;
+    while k < events.len() {
+        let at = events[k].0;
+        while k < events.len() && events[k].0 == at {
+            let (_, starts, i) = events[k];
+            let key = (bounds[i].1 - bounds[i].0, i);
+            if starts {
+                open.insert(key);
+            } else {
+                open.remove(&key);
+            }
+            k += 1;
+        }
+        let Some(&(_, owner)) = open.first() else {
+            owner_of_last = None;
+            continue;
+        };
+        let Some(next) = events.get(k).map(|e| e.0) else { break };
+        match spans.last_mut() {
+            Some(last) if owner_of_last == Some(owner) && last.1 == at => last.1 = next,
+            _ => spans.push((at, next)),
+        }
+        owner_of_last = Some(owner);
+    }
+    spans
+}
+
+/// The span of sorted, disjoint `spans` that holds `address`.
+fn span_at(spans: &[(usize, usize)], address: usize) -> Option<(usize, usize)> {
+    let i = spans.partition_point(|&(start, _)| start <= address);
+    let &(start, end) = spans.get(i.checked_sub(1)?)?;
+    (address < end).then_some((start, end))
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -1901,6 +1985,42 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservation_spans_cut_at_smaller_reservations_inside() {
+        // A placeholder [0x10000, 0x50000) the title split, with a part
+        // [0x20000, 0x30000) of its own; a lone reservation after a gap; a
+        // reservation exactly beside it.
+        let bounds = [(0x10000, 0x50000), (0x20000, 0x30000), (0x60000, 0x70000), (0x70000, 0x80000)];
+        let spans = spans_of(&bounds);
+        assert_eq!(
+            spans,
+            [(0x10000, 0x20000), (0x20000, 0x30000), (0x30000, 0x50000), (0x60000, 0x70000), (0x70000, 0x80000)]
+        );
+        assert_eq!(span_at(&spans, 0x0FFFF), None);
+        assert_eq!(span_at(&spans, 0x10000), Some((0x10000, 0x20000)));
+        assert_eq!(span_at(&spans, 0x1FFFF), Some((0x10000, 0x20000)));
+        assert_eq!(span_at(&spans, 0x20000), Some((0x20000, 0x30000)));
+        assert_eq!(span_at(&spans, 0x4FFFF), Some((0x30000, 0x50000)));
+        assert_eq!(span_at(&spans, 0x50000), None);
+        assert_eq!(span_at(&spans, 0x5FFFF), None);
+        assert_eq!(span_at(&spans, 0x6FFFF), Some((0x60000, 0x70000)));
+        assert_eq!(span_at(&spans, 0x70000), Some((0x70000, 0x80000)));
+        assert_eq!(span_at(&spans, 0x80000), None);
+        assert_eq!(span_at(&[], 0x10000), None);
+    }
+
+    #[test]
+    fn reservation_spans_of_overlaps_and_repeats() {
+        // Two reservations overlapping at one end, one told twice, and an
+        // empty one: the smaller owns the overlap.
+        let bounds = [(0x0, 0x40000), (0x30000, 0x50000), (0x30000, 0x50000), (0x8000, 0x8000)];
+        let spans = spans_of(&bounds);
+        assert_eq!(spans, [(0x0, 0x30000), (0x30000, 0x50000)]);
+        assert_eq!(span_at(&spans, 0x2FFFF), Some((0x0, 0x30000)));
+        assert_eq!(span_at(&spans, 0x40000), Some((0x30000, 0x50000)));
+        assert_eq!(spans_of(&[]), Vec::<(usize, usize)>::new());
+    }
 
     #[test]
     fn owned_index_pool_taken_and_bounds_exactness() {

@@ -20,11 +20,20 @@
 //!
 //! Timing: `auto` and `auto-soft` read the active render/display ratio at the
 //! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
-//! populate the ratio). Samplers created before the first upscaler reset or
-//! dispatch receive offset `0.0` until recreated; static samplers in root
-//! signatures are not touched. One INFO line logs the mode; once, after 30 s
-//! or 256 samplers, a second logs the histogram of incoming title biases and
+//! populate the ratio). Before the first of those (the title makes most of
+//! its samplers at boot, before its first frame reset) the ratio is the one
+//! the settings select (`dlss::render_ratio`: DLSS's scale as asked, nothing
+//! for another upscaler or none), so boot samplers get the offset of the
+//! mode the run starts in rather than `0.0`; from the first reset or
+//! dispatch on it is only what those say. Static samplers in root signatures
+//! are not touched. One INFO line logs the mode; once, after 30 s or 256
+//! samplers, a second logs the histogram of incoming title biases and
 //! changed/kept counts, after which the enabled path is lock-free.
+//!
+//! This is the one place the layer adds a bias: the console decoder
+//! ([`crate::sampler::console`]) hands the title's own on, so none stacks.
+//! `LARP_ANISO` ([`crate::sampler::anisotropic`]) is applied here too, to
+//! the same two kinds of sampler and whatever this switch says.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -44,6 +53,10 @@ const MAX_OFFSET: f32 = 16.0;
 /// The scene's width over the display's width while DLSS/FSR is active, as f32
 /// bits (`0`: upscaler off or unknown). Updated by `crate::dlss` via [`set_scale`].
 static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
+/// Whether `crate::dlss` has said how the upscaler stands ([`set_scale`]):
+/// until its first frame reset or dispatch, [`RENDER_RATIO`]'s `0` is
+/// "not said yet", not "off".
+static SCALE_SAID: AtomicBool = AtomicBool::new(false);
 /// Set once the one-time histogram summary has been logged so steady-state
 /// sampler creation never touches the stats mutex.
 static SUMMARISED: AtomicBool = AtomicBool::new(false);
@@ -83,11 +96,26 @@ fn mode() -> Mode {
 pub(crate) fn set_scale(ratio: Option<f32>) {
     let bits = ratio.filter(|r| r.is_finite() && *r > 0.0).map_or(0, f32::to_bits);
     RENDER_RATIO.store(bits, Relaxed);
+    SCALE_SAID.store(true, Relaxed);
 }
 
+/// The ratio the offsets go by: what [`set_scale`] last said, or, before it
+/// has said anything (samplers made at boot), the one the settings select.
 fn render_ratio() -> Option<f32> {
-    let bits = RENDER_RATIO.load(Relaxed);
-    (bits != 0).then(|| f32::from_bits(bits))
+    ratio_of(RENDER_RATIO.load(Relaxed), SCALE_SAID.load(Relaxed), crate::dlss::render_ratio)
+}
+
+/// [`render_ratio`] of [`RENDER_RATIO`]'s bits (`0`: none), whether
+/// [`set_scale`] has said anything yet, and the ratio selected at startup,
+/// which is asked only while it has not.
+fn ratio_of(bits: u32, said: bool, selected: impl FnOnce() -> Option<f32>) -> Option<f32> {
+    if bits != 0 {
+        Some(f32::from_bits(bits))
+    } else if said {
+        None
+    } else {
+        selected().filter(|r| r.is_finite() && *r > 0.0)
+    }
 }
 
 fn describe(mode: Mode) -> String {
@@ -206,21 +234,22 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
-/// The console decoder still applies its older DLSS-only offset. Recover
-/// the incoming bias before applying this module's policy.
+/// The console's description as the host's, its bias the title's own (the
+/// decoder adds none).
 fn console_desc(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    let mut desc = crate::sampler::console(words);
-    desc.MipLODBias = f32::from_bits(words[11]);
-    desc
+    crate::sampler::console(words)
 }
 
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     adjust(console_desc(words))
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// The sampler the title made, with the switch's offset on its bias (and
+/// `LARP_ANISO`'s floor on its anisotropy, a switch of its own:
+/// [`crate::sampler::anisotropic`]). Both off (the default): `desc` as it
+/// came, at the cost of two `OnceLock` reads.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let desc = crate::sampler::anisotropic(desc);
     let mode = mode();
     if mode == Mode::Off {
         return desc;
@@ -369,6 +398,26 @@ mod tests {
         assert_eq!(s.buckets, [1, 1, 0, 3, 1, 0, 1]);
         assert_eq!((s.total, s.changed, s.same, s.kept), (7, 2, 1, [1, 1, 1, 1]));
         assert!(s.summary().contains("7 samplers"));
+    }
+
+    #[test]
+    fn boot_samplers_go_by_the_selected_ratio_until_the_upscaler_has_said() {
+        let never = || -> Option<f32> { panic!("not asked once the upscaler has said") };
+        // Nothing said yet: the ratio selected at startup, where it is usable.
+        assert_eq!(ratio_of(0, false, || Some(0.5)), Some(0.5));
+        assert_eq!(ratio_of(0, false, || None), None);
+        for unusable in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert_eq!(ratio_of(0, false, || Some(unusable)), None, "{unusable}");
+        }
+        // Said: what was said, off included, whatever was selected.
+        assert_eq!(ratio_of(0.667f32.to_bits(), true, never), Some(0.667));
+        assert_eq!(ratio_of(0, true, never), None);
+        assert_eq!(ratio_of(0.5f32.to_bits(), false, never), Some(0.5));
+        // So a sampler made at boot under DLSS Performance is biased as one
+        // made after the first frame reset is, not by 0.
+        assert_eq!(offset(Mode::AutoSoft, ratio_of(0, false, || Some(0.5))), -1.0);
+        assert_eq!(offset(Mode::Auto, ratio_of(0, false, || Some(0.5))), -2.0);
+        assert_eq!(offset(Mode::AutoSoft, ratio_of(0, true, never)), 0.0);
     }
 
     #[test]
