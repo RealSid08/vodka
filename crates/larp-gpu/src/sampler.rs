@@ -15,9 +15,15 @@
 //! title's and the one asked (`LARP_ANISO=16`: 16x). Unset, empty or
 //! unreadable: every description as the title made it. Kept as they are
 //! either way: samplers that do not filter anisotropically (the layer does
-//! not turn a bilinear or trilinear sampler into an anisotropic one),
-//! anisotropic comparison and minimum/maximum samplers, and the static
-//! samplers in root signatures.
+//! not turn a bilinear or trilinear sampler into an anisotropic one), and
+//! anisotropic comparison and minimum/maximum samplers.
+//!
+//! The static samplers in root signatures take the same floor
+//! (`crate::pipeline::samplers::upgrade`, which reads [`aniso_override`]).
+//! `LARP_ANISO_TRILINEAR=1` ([`aniso_trilinear`], off by default, only with
+//! `LARP_ANISO` above 1): their plain wrap/wrap/wrap trilinear samplers
+//! (0x15) become anisotropic at the floor too. Dynamic samplers are never
+//! promoted.
 
 use std::sync::OnceLock;
 
@@ -43,8 +49,8 @@ fn asked_anisotropy() -> Option<u32> {
         let asked = parse_anisotropy(&value);
         match asked {
             Some(n) => tracing::info!(
-                "{ANISO_SWITCH}: the title's anisotropic samplers filter at {n}x or more (the others, and the \
-                 static samplers in root signatures, are as the title made them)"
+                "{ANISO_SWITCH}: the title's anisotropic samplers, static ones in root signatures included, \
+                 filter at {n}x or more (the others are as the title made them)"
             ),
             None if !value.trim().is_empty() => {
                 tracing::warn!("{ANISO_SWITCH}={value} is not a whole number from 1 to 16, not used")
@@ -52,6 +58,40 @@ fn asked_anisotropy() -> Option<u32> {
             None => {}
         }
         asked
+    })
+}
+
+/// What [`ANISO_SWITCH`] asked for at the start (`None`: unset, empty or
+/// unreadable), for the static samplers (`crate::pipeline::samplers`).
+pub(crate) fn aniso_override() -> Option<u32> {
+    asked_anisotropy()
+}
+
+/// The environment variable that lets the static samplers' wrap trilinear
+/// samplers become anisotropic ([`aniso_trilinear`]).
+pub(crate) const ANISO_TRILINEAR_SWITCH: &str = "LARP_ANISO_TRILINEAR";
+
+/// Whether a value of [`ANISO_TRILINEAR_SWITCH`] turns it on: `1`, `on`,
+/// `true` or `yes` (any case); anything else, unset included, is off.
+pub(crate) fn parse_trilinear(value: &str) -> bool {
+    ["1", "on", "true", "yes"].iter().any(|w| w.eq_ignore_ascii_case(value.trim()))
+}
+
+/// Whether [`ANISO_TRILINEAR_SWITCH`] was on at the start: the static
+/// samplers' plain wrap trilinear samplers (0x15) then filter
+/// anisotropically at [`aniso_override`]'s floor. Off by default; nothing
+/// without [`ANISO_SWITCH`].
+pub(crate) fn aniso_trilinear() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var(ANISO_TRILINEAR_SWITCH).is_ok_and(|v| parse_trilinear(&v));
+        if on {
+            tracing::info!(
+                "{ANISO_TRILINEAR_SWITCH}: the static samplers' wrap trilinear samplers filter anisotropically \
+                 at {ANISO_SWITCH}'s floor (none without it)"
+            );
+        }
+        on
     })
 }
 
@@ -219,6 +259,16 @@ mod tests {
         // Not a whole number: nothing asked.
         for unreadable in ["", " ", "-4", "4.5", "16x", "max", "on", "4294967296"] {
             assert_eq!(parse_anisotropy(unreadable), None, "{unreadable:?}");
+        }
+    }
+
+    #[test]
+    fn the_trilinear_switch_parses() {
+        for on in ["1", " on ", "TRUE", "yes"] {
+            assert!(parse_trilinear(on), "{on:?}");
+        }
+        for off in ["", "0", "off", "no", "2", "maybe"] {
+            assert!(!parse_trilinear(off), "{off:?}");
         }
     }
 

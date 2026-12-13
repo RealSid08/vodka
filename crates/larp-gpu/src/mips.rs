@@ -668,7 +668,7 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 }
 
 /// The bytes one submission's drain of the handles' ops copies at most
-/// ([`take_budget`]): `LARP_MIP_BUDGET_MB` (read once), 24 MiB if unset;
+/// ([`take_budget`]): `LARP_MIP_BUDGET_MB` (read once), 64 MiB if unset;
 /// 0 is no limit.
 pub(crate) fn upload_budget() -> usize {
     static BUDGET: OnceLock<usize> = OnceLock::new();
@@ -676,7 +676,7 @@ pub(crate) fn upload_budget() -> usize {
         std::env::var("LARP_MIP_BUDGET_MB")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(24)
+            .unwrap_or(64)
             .saturating_mul(1 << 20)
     })
 }
@@ -2092,7 +2092,11 @@ impl Store {
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        // On tight (<10 GiB) cards, cap the extra trim reserve at 192 MiB so
+        // the kept-mip cache isn't permanently emptied to 0 MB whenever card
+        // use sits near target.
+        let trim_reserve = if crate::cardmem::tight_budget() { f.reserve().min(192 << 20) } else { f.reserve() };
+        let asked = f.used.saturating_add(trim_reserve).saturating_sub(f.target());
         if asked == 0 {
             return;
         }

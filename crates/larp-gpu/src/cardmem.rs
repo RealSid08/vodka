@@ -126,8 +126,27 @@ impl Figures {
     /// On a card under [`SHARE_UNDER`] the active upscaler / frame
     /// generation reservation ([`upscaler_reserved`]) comes off it too, so
     /// streamed textures leave room for what NGX and Streamline allocate.
+    ///
+    /// The reservation comes off the system's own budget, not off a lower
+    /// `--card-budget`: that one already leaves room under the system's, and
+    /// taking the reservation off it again held an 8 GB card (system 7250 MB,
+    /// `--card-budget 6656`, DLSS-G on) at 5936 MB with 1.6 GB of the card
+    /// free. A `--card-budget` still caps the target, less its own margin.
     pub(crate) fn target(&self) -> u64 {
-        target_less(self.budget, upscaler_reserved())
+        self.target_with(upscaler_reserved())
+    }
+
+    /// [`Figures::target`] with `reserved` bytes held for the upscaler and
+    /// frame generation. With no `--card-budget` (`budget == system`) it is
+    /// `target_less(system, reserved)`.
+    fn target_with(&self, reserved: u64) -> u64 {
+        target_less(self.system, reserved).min(target_less(self.budget, 0))
+    }
+
+    /// The card's use is past the target by more than [`CARD_OVER_SLACK`]:
+    /// what raises the streaming pressure ([`Sample::card_over`]).
+    fn over_by_slack(&self, target: u64) -> bool {
+        self.used > target.saturating_add(CARD_OVER_SLACK)
     }
 }
 
@@ -153,15 +172,15 @@ pub(crate) fn upscaler_reserved() -> u64 {
     UPSCALER_RESERVED.load(Relaxed)
 }
 
-/// What DLSS frame generation is held at when Streamline has reported no
-/// estimate yet (or FSR frame generation runs): its targets and input copies
-/// at 1440p to 4K.
-const FG_RESERVE_DEFAULT: u64 = 512 << 20;
-/// What Ray Reconstruction's feature and guides are held at (the SR feature
-/// kept beside it with `LARP_DLSS_KEEP_SR=1` included).
-const RR_RESERVE: u64 = 256 << 20;
+/// Headroom held for DLSS/FSR frame generation's transient scratch and resize
+/// spikes on tight (<10 GiB) cards. Once frame generation is running its steady
+/// allocations are already counted inside DXGI's `used`, so keeping this modest
+/// avoids double-counting FG VRAM and unnecessarily thinning mid/far textures.
+const FG_RESERVE_DEFAULT: u64 = 128 << 20;
+/// Transient headroom held for Ray Reconstruction's feature and guides.
+const RR_RESERVE: u64 = 128 << 20;
 /// The most the reservation takes off the target.
-const UPSCALER_RESERVE_MOST: u64 = 1536 << 20;
+const UPSCALER_RESERVE_MOST: u64 = 256 << 20;
 
 /// The reservation for frame generation (`fg_on`, with Streamline's
 /// `estimated_vram_usage_in_bytes` `fg_estimate`, 0 when not reported) and
@@ -170,7 +189,7 @@ fn upscaler_reservation(fg_on: bool, fg_estimate: u64, rr_on: bool) -> u64 {
     let fg = match (fg_on, fg_estimate) {
         (false, _) => 0,
         (true, 0) => FG_RESERVE_DEFAULT,
-        (true, estimate) => estimate,
+        (true, estimate) => estimate.min(FG_RESERVE_DEFAULT),
     };
     let rr = if rr_on { RR_RESERVE } else { 0 };
     fg.saturating_add(rr).min(UPSCALER_RESERVE_MOST)
@@ -343,9 +362,10 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// own jobs; its own priorities and prefetch by motion stay its own.
 ///
 /// Stepped once a frame: up one level after [`RAISE_FRAMES`] frames in a row
-/// with refusals at the pool's budget or the card's use past its target;
+/// with refusals at the pool's budget or the card's use past its target by
+/// more than [`CARD_OVER_SLACK`] (the latter only to [`CARD_OVER_MOST`]);
 /// down one after a calm of [`LOWER_FRAMES`] frames (no refusals, the pool
-/// under nine tenths of its budget, the card under its target), the calm
+/// under nine tenths of its budget, the card at or under its target), the calm
 /// asked for doubling each time a lowering is undone soon after
 /// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
 /// stays at level 0: nothing changes there.
@@ -370,14 +390,26 @@ pub(crate) struct Sample {
     pub(crate) refused: u64,
     /// The pool's use in thousandths of its budget.
     pub(crate) pool_milli: u64,
-    /// The card's use is past the layer's target.
+    /// The card's use is past the layer's target by more than
+    /// [`CARD_OVER_SLACK`]: raises the pressure (to [`CARD_OVER_MOST`]).
     pub(crate) card_over: bool,
+    /// The card's use is past the layer's target at all: holds the level
+    /// (no lowering), raises nothing.
+    pub(crate) card_past: bool,
 }
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
-/// The most the card past its target raises the pressure to (far and middle
-/// bands thinned, the nearest whole).
-const CARD_OVER_MOST: u32 = 2;
+/// The most the card past its target raises the pressure to: the far bands
+/// (0-1) thinned by one level, the middle (2) and the nearest whole. Only
+/// refusals at the title's pool thin the middle band. (At 2, an 8 GB card a
+/// few MB over its target had its mid-distance textures blurred with 1.6 GB
+/// of the card free.)
+const CARD_OVER_MOST: u32 = 1;
+/// How far past the target the card's use must be before it raises the
+/// pressure: the use moves by tens of MB from frame to frame, and an 8 GB
+/// card 9 MB over its target was raised on every frame. Growth of the
+/// streamed textures' heaps ([`may_grow`]) still stops at the target itself.
+const CARD_OVER_SLACK: u64 = 96 << 20;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
 const BOUNCE_FRAMES: u32 = 300;
@@ -416,7 +448,7 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
+        if s.pool_milli >= 900 || ((s.card_over || s.card_past) && self.level <= CARD_OVER_MOST) {
             // Full but taking what it asks: hold.
             self.calm = 0;
             return None;
@@ -456,12 +488,12 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let (card_over, card_past) = figures().map_or((false, false), card_sample);
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    if let Some(level) = p.step(Sample { refused, pool_milli, card_over, card_past }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -479,6 +511,18 @@ pub(crate) fn pressure_tick(frame: u64) {
     if let Some(f) = figures() {
         crate::pager::elastic_tick(f.used, texture_heap_room(), f.target());
     }
+}
+
+/// The card's part of a [`Sample`] by the figures `f`: (`card_over`,
+/// `card_past`).
+fn card_sample(f: Figures) -> (bool, bool) {
+    card_sample_at(f, f.target())
+}
+
+/// [`card_sample`] against `target`: past it by more than
+/// [`CARD_OVER_SLACK`] raises, past it at all holds.
+fn card_sample_at(f: Figures, target: u64) -> (bool, bool) {
+    (f.over_by_slack(target), f.used > target)
 }
 
 /// Free space in the texture heaps the pool's next textures are placed in,
@@ -782,9 +826,11 @@ mod tests {
         // Nothing on: as before.
         assert_eq!(upscaler_reservation(false, 0, false), 0);
         assert_eq!(target_less(EIGHT_GB_BUDGET, 0), EIGHT_GB_BUDGET - EIGHT_GB_BUDGET / 32);
-        // DLSS-G with Streamline's estimate, and without one yet.
-        let estimate = 700 << 20;
+        // DLSS-G with Streamline's estimate (capped at FG_RESERVE_DEFAULT so
+        // steady allocations already in `used` are not double-counted), and without one.
+        let estimate = 96 << 20;
         assert_eq!(upscaler_reservation(true, estimate, false), estimate);
+        assert_eq!(upscaler_reservation(true, 700 << 20, false), FG_RESERVE_DEFAULT);
         assert_eq!(upscaler_reservation(true, 0, false), FG_RESERVE_DEFAULT);
         // An estimate while generation is off holds nothing.
         assert_eq!(upscaler_reservation(false, estimate, false), 0);
@@ -805,8 +851,8 @@ mod tests {
     }
 
     // LarpCity PR #5691: the streaming pressure.
-    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
-    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
+    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false, card_past: false };
+    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false, card_past: false };
 
     fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
         (0..frames).filter_map(|_| p.step(s)).collect()
@@ -833,7 +879,7 @@ mod tests {
     fn a_card_with_room_is_never_thinned() {
         let mut p = Pressure::default();
         assert!(run(&mut p, CALM, 10_000).is_empty());
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false, card_past: false }, 10_000).is_empty());
         assert_eq!(p.level, 0);
     }
 
@@ -844,12 +890,12 @@ mod tests {
         // Held at the most.
         assert!(run(&mut p, PRESSED, 1000).is_empty());
         // A full pool that takes what it asks for holds the level.
-        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
+        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false, card_past: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
         assert_eq!(run(&mut p, CALM, 1), [3]);
         // The card past its target presses as refusals do.
         let mut q = Pressure::default();
-        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true, card_past: true }, RAISE_FRAMES), [1]);
     }
 
     #[test]
@@ -865,17 +911,87 @@ mod tests {
 
     #[test]
     fn the_card_past_its_target_thins_far_bands_only_and_holds() {
-        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_past: true };
         let mut p = Pressure::default();
         // Raised to the card's most and held there, however long.
         assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
         // Refusals raise past it; the card past its target alone then
         // lowers back to its most, not below.
-        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
-        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
+        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true, card_past: true };
+        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [CARD_OVER_MOST + 1, CARD_OVER_MOST + 2]);
         let levels = run(&mut p, OVER, 1_000_000);
         assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
         assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
+    }
+
+    #[test]
+    fn the_card_past_its_target_keeps_the_middle_band_whole() {
+        // The card alone thins only the far bands, by one level: band 2
+        // (mid-distance) and band 3 (near) keep the title's choice.
+        assert_eq!(CARD_OVER_MOST, 1);
+        assert_eq!((0..=3).map(|b| adaptive_drop(CARD_OVER_MOST, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true, card_past: true };
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, OVER, 100_000), [1]);
+        assert_eq!(adaptive_drop(p.level, 2), 0);
+        // Refusals at the title's pool still thin the middle band.
+        let refused = Sample { refused: 5, pool_milli: 1000, card_over: true, card_past: true };
+        assert_eq!(run(&mut p, refused, RAISE_FRAMES), [2]);
+        assert_eq!(adaptive_drop(p.level, 2), 1);
+    }
+
+    #[test]
+    fn a_card_just_past_its_target_is_not_raised() {
+        let budget = 7250 << 20;
+        let target = 5936 << 20;
+        let at = |over: u64| Figures { budget, system: budget, used: target + over };
+        assert_eq!(card_sample_at(at(0), target), (false, false));
+        // 9 MB over (the 8 GB card seen raised on every frame): holds, raises nothing.
+        assert_eq!(card_sample_at(at(9 << 20), target), (false, true));
+        assert_eq!(card_sample_at(at(CARD_OVER_SLACK), target), (false, true));
+        // 128 MB over: raises.
+        assert_eq!(card_sample_at(at(128 << 20), target), (true, true));
+        let sample = |over: u64| {
+            let (card_over, card_past) = card_sample_at(at(over), target);
+            Sample { refused: 0, pool_milli: 500, card_over, card_past }
+        };
+        let mut p = Pressure::default();
+        assert!(run(&mut p, sample(9 << 20), 100_000).is_empty());
+        assert_eq!(p.level, 0);
+        assert_eq!(run(&mut p, sample(128 << 20), RAISE_FRAMES), [1]);
+        // Back within the slack but still past the target: held, not lowered.
+        assert!(run(&mut p, sample(9 << 20), 100_000).is_empty());
+        assert_eq!(p.level, 1);
+        // At the target: lowered after the calm.
+        assert_eq!(run(&mut p, sample(0), LOWER_FRAMES), [0]);
+    }
+
+    #[test]
+    fn a_card_budget_does_not_take_the_reservation_twice() {
+        // An RTX 3070 Ti: the system's budget 7250 MB, 512 MB hypothetical reservation.
+        let system: u64 = 7250 << 20;
+        let reserved = 512 << 20;
+        let f = |asked: u64| Figures { budget: system.min(asked), system, used: 0 };
+        // No --card-budget: the system's budget less its margin and the reservation, as before.
+        assert_eq!(f(system).target_with(reserved), target_less(system, reserved));
+        assert_eq!(f(system).target_with(0), target_less(system, 0));
+        // --card-budget 6656: its own margin only, not the reservation again
+        // (which held the card at 5936 MB).
+        assert_eq!(target_less(6656 << 20, reserved), 5936 << 20);
+        assert_eq!(f(6656 << 20).target_with(reserved), (6656 - 6656 / 32) << 20);
+        assert!(f(6656 << 20).target_with(reserved) <= target_less(system, reserved));
+        // --card-budget 7040: the system's budget less its margin and the
+        // reservation still bounds it.
+        assert_eq!(f(7040 << 20).target_with(reserved), target_less(system, reserved));
+        assert_eq!(target_less(system, reserved), system - system / 32 - reserved);
+        // Never above what the launch asked, less its margin.
+        for asked in [4096u64 << 20, 6656 << 20, 7040 << 20, system] {
+            for reserved in [0, RR_RESERVE, FG_RESERVE_DEFAULT, UPSCALER_RESERVE_MOST] {
+                let t = f(asked).target_with(reserved);
+                assert!(t <= target_less(asked, 0), "asked {} MB", asked >> 20);
+                assert!(t <= target_less(system, reserved), "asked {} MB", asked >> 20);
+            }
+        }
     }
 
     #[test]

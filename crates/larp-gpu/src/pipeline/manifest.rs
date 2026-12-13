@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 66] = [
+const RUNTIME_ONLY: [&str; 67] = [
     "LARP_UPLOAD_ARENA_SHARED",
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
@@ -113,6 +113,9 @@ const RUNTIME_ONLY: [&str; 66] = [
     "LARP_REFLEX_LIMITER",
     "LARP_TITLE_POLL_WAIT",
     "LARP_ANISO",
+    // With `LARP_ANISO` and `LARP_MIP_BIAS`: what they do to static
+    // samplers is in `super::samplers::identity` and the blob names.
+    "LARP_ANISO_TRILINEAR",
     "LARP_SL_TAG_VOLATILE",
     "LARP_SL_BUFFERS",
     "LARP_MIP_BIAS",

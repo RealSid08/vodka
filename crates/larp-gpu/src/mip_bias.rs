@@ -25,10 +25,18 @@
 //! the settings select (`dlss::render_ratio`: DLSS's scale as asked, nothing
 //! for another upscaler or none), so boot samplers get the offset of the
 //! mode the run starts in rather than `0.0`; from the first reset or
-//! dispatch on it is only what those say. Static samplers in root signatures
-//! are not touched. One INFO line logs the mode; once, after 30 s or 256
-//! samplers, a second logs the histogram of incoming title biases and
-//! changed/kept counts, after which the enabled path is lock-free.
+//! dispatch on it is only what those say. One INFO line logs the mode; once,
+//! after 30 s or 256 samplers, a second logs the histogram of incoming title
+//! biases and changed/kept counts, after which the enabled path is lock-free
+//! (the check is made only as samplers are made, so a run that makes fewer
+//! than 256 after the first logs it at the next one past 30 s, or never).
+//!
+//! Static samplers in root signatures (`crate::pipeline::samplers::upgrade`)
+//! take [`current_offset`]: the offset of the first moment it is asked
+//! (right after the device is made, the ratio then the one the settings
+//! select), frozen for the run, since their places and blob names must not
+//! change within it. Only a negative offset is given them, and as a floor,
+//! not a sum: a title bias already below it stays.
 //!
 //! This is the one place the layer adds a bias: the console decoder
 //! ([`crate::sampler::console`]) hands the title's own on, so none stacks.
@@ -142,6 +150,29 @@ pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
     } else {
         0.0
     }
+}
+
+/// The offset the static samplers take this run (`None`: off, or an offset
+/// of 0): [`offset`] of the mode at the first call and the ratio then,
+/// frozen, so every root signature of the run agrees with the samplers
+/// `crate::pipeline::samplers::prime` made. Always finite.
+pub(crate) fn current_offset() -> Option<f32> {
+    static FROZEN: OnceLock<Option<f32>> = OnceLock::new();
+    *FROZEN.get_or_init(|| {
+        let mode = mode();
+        if mode == Mode::Off {
+            return None;
+        }
+        let ratio = render_ratio();
+        let v = offset(mode, ratio);
+        tracing::info!(
+            "{SWITCH}: static samplers take {v:+.3} for this run ({}; render/display {}), negative offsets only, \
+             never past a title bias already lower",
+            describe(mode),
+            ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"))
+        );
+        (v != 0.0).then_some(v)
+    })
 }
 
 /// What became of one sampler.
