@@ -186,6 +186,18 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ALIAS_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
     "LARP_LATEWARP_PATH",
+    // Frame pacing, Streamline tagging, diagnostics and the mip budget do
+    // not change a PSO.
+    "LARP_FRAMETIME_CSV",
+    "LARP_MIP_BUDGET_MB",
+    "LARP_REFLEX_LIMITER",
+    "LARP_SL_BUFFERS",
+    "LARP_SL_TAG_VOLATILE",
+    // What these do to static samplers is in `super::samplers::identity`
+    // and the blob names (`super::samplers::upgrade`). `LARP_MIP_BIAS`
+    // stays in the identity as well (test below).
+    "LARP_ANISO",
+    "LARP_ANISO_TRILINEAR",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];

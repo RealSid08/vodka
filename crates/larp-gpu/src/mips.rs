@@ -678,9 +678,137 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
 
-/// What waits for the submission about to start, in order.
+/// What waits for the submission about to start, in order: as much as
+/// one submission's upload budget takes ([`upload_budget`],
+/// [`take_budget`]), the rest left for the submissions after.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    take_budget(upload_budget())
+}
+
+/// The bytes one submission's drain of the handles' ops copies at most
+/// ([`take_budget`]): `LARP_MIP_BUDGET_MB` (read once), 64 MiB if unset;
+/// 0 is no limit.
+pub(crate) fn upload_budget() -> usize {
+    static BUDGET: OnceLock<usize> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("LARP_MIP_BUDGET_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(64)
+            .saturating_mul(1 << 20)
+    })
+}
+
+/// What waits for the submission about to start, in order: the first ops
+/// whose copies come to about `max_bytes` (0: all of them), the rest left
+/// queued, ahead of what is queued after, for the submissions after. The
+/// ops are cut only where every op taken that fills a texture a `Shows`
+/// still queued names has that `Shows` taken with it ([`budget_cut`]); the
+/// ops up to the first such place are taken however many bytes they copy,
+/// so the queue always moves. (A `Shows` left queued is not published:
+/// `crate::texevents::handles_sent` goes by the `Shows` a drain took.)
+pub(crate) fn take_budget(max_bytes: usize) -> Vec<Op> {
+    let mut ops = std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()));
+    if max_bytes == 0 || ops.is_empty() {
+        return ops;
+    }
+    // Weighed outside the queue's lock (a card copy asks the device for
+    // its footprints). What is queued meanwhile goes after the rest put
+    // back below, as it would have.
+    let weighed: Vec<Weighed> = ops.iter().map(weigh).collect();
+    let cut = budget_cut(&weighed, max_bytes as u64);
+    if cut < ops.len() {
+        let rest = ops.split_off(cut);
+        add(BUDGET_DEFERRED, rest.len() as u64);
+        let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+        let after = std::mem::replace(&mut *queued, rest);
+        queued.extend(after);
+    }
+    ops
+}
+
+/// What [`budget_cut`] needs of an op: about how many bytes it copies, the
+/// texture it fills, and the texture it makes a handle's (`Shows`), each
+/// texture by its address.
+#[derive(Clone, Copy, Debug, Default)]
+struct Weighed {
+    bytes: u64,
+    into: Option<usize>,
+    shows: Option<usize>,
+}
+
+fn weigh(op: &Op) -> Weighed {
+    let key = |hosted: &Arc<Hosted>| Some(Arc::as_ptr(hosted) as usize);
+    match op {
+        Op::Upload { into, copies, .. } => Weighed {
+            bytes: copies.iter().map(|(_, f)| footprint_bytes(&f.Footprint)).sum(),
+            into: key(into),
+            shows: None,
+        },
+        Op::GpuUpload { into, prepared, .. } => {
+            Weighed { bytes: footprint_bytes(&prepared.footprint.Footprint), into: key(into), shows: None }
+        }
+        Op::Copy { into, subresources, .. } => {
+            let desc = into.desc();
+            Weighed {
+                bytes: subresources.iter().map(|&(_, to)| footprint(desc, to).map_or(0, |f| f.3)).sum(),
+                into: key(into),
+                shows: None,
+            }
+        }
+        Op::Shows { hosted, .. } => Weighed { bytes: 0, into: None, shows: key(hosted) },
+    }
+}
+
+/// The bytes a footprint's rows take (block-compressed rows are of 4
+/// texel rows each).
+fn footprint_bytes(f: &D3D12_SUBRESOURCE_FOOTPRINT) -> u64 {
+    // BC1 to BC5, BC6H and BC7.
+    let blocks = matches!(f.Format.0, 70..=84 | 94..=99);
+    let rows = if blocks { f.Height.div_ceil(4) } else { f.Height };
+    u64::from(f.RowPitch) * u64::from(rows) * u64::from(f.Depth.max(1))
+}
+
+/// How many of `ops` (in queue order) one drain takes for `max_bytes`: a
+/// cut falls only where no op before it fills a texture whose `Shows` lies
+/// after it (a change's uploads and copies go with the `Shows` they come
+/// before). The first such place is taken whatever its bytes; after it,
+/// the last one at most `max_bytes` in. `ops.len()` when all fit or there
+/// is no limit (0).
+fn budget_cut(ops: &[Weighed], max_bytes: u64) -> usize {
+    if max_bytes == 0 {
+        return ops.len();
+    }
+    // Per op, the first `Shows` after it of the texture it fills.
+    let mut shows_after: Vec<Option<usize>> = vec![None; ops.len()];
+    let mut next_shows: HashMap<usize, usize> = HashMap::new();
+    for (i, op) in ops.iter().enumerate().rev() {
+        if let Some(into) = op.into {
+            shows_after[i] = next_shows.get(&into).copied();
+        }
+        if let Some(hosted) = op.shows {
+            next_shows.insert(hosted, i);
+        }
+    }
+    let (mut cut, mut bytes, mut need) = (0, 0u64, 0);
+    for (i, op) in ops.iter().enumerate() {
+        bytes = bytes.saturating_add(op.bytes);
+        if let Some(shows) = shows_after[i] {
+            need = need.max(shows + 1);
+        }
+        let end = i + 1;
+        if end < need {
+            continue;
+        }
+        if bytes > max_bytes && cut > 0 {
+            break;
+        }
+        cut = end;
+        if bytes >= max_bytes {
+            break;
+        }
+    }
+    cut
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -2284,7 +2412,7 @@ impl Store {
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
-        let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
+        let asked = f.used.saturating_add(trim_reserve(&f)).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
@@ -2345,6 +2473,24 @@ impl Store {
         Some(s.bytes)
     }
 }
+
+/// The free space [`Store::trim`] asks of the host textures' heaps past
+/// the target: the card's reserve ([`crate::cardmem::Figures::reserve`]),
+/// at most [`TIGHT_TRIM_RESERVE_MOST`] on a budget under 10 GiB
+/// ([`crate::cardmem::tight_budget`]).
+fn trim_reserve(f: &crate::cardmem::Figures) -> u64 {
+    trim_reserve_for(f.reserve(), crate::cardmem::tight_budget())
+}
+
+fn trim_reserve_for(reserve: u64, tight: bool) -> u64 {
+    if tight { reserve.min(TIGHT_TRIM_RESERVE_MOST) } else { reserve }
+}
+
+/// The most [`trim_reserve`] asks on a tight budget: with the whole
+/// reserve (a sixteenth of the budget, ~450 MB on an 8 GB card) the kept
+/// mip textures were all dropped whenever the card's use sat near its
+/// target, the cache held at 0 MB.
+const TIGHT_TRIM_RESERVE_MOST: u64 = 192 << 20;
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
@@ -3669,7 +3815,8 @@ const EARLY_PANICKED: usize = 51;
 const DEFERRED: usize = 52;
 const FALLBACK: usize = 53;
 const LANDING_US: usize = 54;
-const COUNTS: usize = 55;
+const BUDGET_DEFERRED: usize = 55;
+const COUNTS: usize = 56;
 
 static FRAME: [AtomicU64; COUNTS] = [const { AtomicU64::new(0) }; COUNTS];
 
@@ -3702,7 +3849,8 @@ pub(crate) fn line(frames: f64) {
                  released {:.2}; reads into transient buffers {:.2}, {:.2} MB; detiled {:.2} MB (reads with no upload \
                  memory {:.2}, slices not detiled {:.2}); card copies {:.1} subresources, {:.2} MB; views of handles \
                  {:.1}, through device 0x230 {:.2}; textures exchanged {:.2}, slots made again {:.1}; resource \
-                 objects asked for at a handle {:.2}; now {live} handles, {buffers} buffers waiting for bytes",
+                 objects asked for at a handle {:.2}; ops left for a later submission by the upload budget {:.1}; \
+                 now {live} handles, {buffers} buffers waiting for bytes",
                 c[HANDED_WHOLE],
                 c[HANDED_IN_PLACE],
                 c[GROWN],
@@ -3720,6 +3868,7 @@ pub(crate) fn line(frames: f64) {
                 c[EXCHANGED],
                 c[SLOTS_REMADE],
                 c[OBJECTS_ASKED],
+                c[BUDGET_DEFERRED],
             );
             let images = c[IMAGES_CARD].max(f64::MIN_POSITIVE);
             tracing::debug!(
@@ -3768,7 +3917,7 @@ pub(crate) fn line(frames: f64) {
                         "; the host textures' heaps: {} MB, {} MB of them free ({} MB asked free by the budget now)",
                         heaps >> 20,
                         heaps.saturating_sub(taken) >> 20,
-                        (f.used + f.reserve()).saturating_sub(f.target()) >> 20
+                        (f.used + trim_reserve(&f)).saturating_sub(f.target()) >> 20
                     )
                 });
                 format!(
@@ -3953,8 +4102,72 @@ mod row_tests {
 }
 
 #[cfg(test)]
+mod budget_tests {
+    use super::{Weighed, budget_cut};
+
+    fn upload(bytes: u64, into: usize) -> Weighed {
+        Weighed { bytes, into: Some(into), shows: None }
+    }
+
+    fn shows(hosted: usize) -> Weighed {
+        Weighed { bytes: 0, into: None, shows: Some(hosted) }
+    }
+
+    #[test]
+    fn no_limit_or_all_fitting_takes_everything() {
+        let ops = [upload(10, 1), shows(1), upload(10, 2), shows(2)];
+        assert_eq!(budget_cut(&ops, 0), 4);
+        assert_eq!(budget_cut(&ops, 100), 4);
+        assert_eq!(budget_cut(&[], 10), 0);
+    }
+
+    #[test]
+    fn a_shows_stays_with_its_own_uploads_and_copies() {
+        // Change 1: two uploads and a copy, then its Shows; change 2 after.
+        let ops = [upload(8, 1), upload(8, 1), upload(8, 1), shows(1), upload(8, 2), shows(2)];
+        // The budget runs out inside change 1: it is taken whole, Shows too.
+        assert_eq!(budget_cut(&ops, 10), 4);
+        // Room for change 1 and part of change 2: change 2 waits whole.
+        assert_eq!(budget_cut(&ops, 30), 4);
+        assert_eq!(budget_cut(&ops, 32), 6);
+    }
+
+    #[test]
+    fn interleaved_changes_cut_only_once_every_open_shows_is_in() {
+        // Uploads of 1 and 2 interleave; 1's Shows comes before 2's.
+        let ops = [upload(4, 1), upload(4, 2), shows(1), upload(4, 2), shows(2), upload(4, 3)];
+        // After `shows(1)` change 2 is still open (its upload was taken):
+        // the first place to cut is after `shows(2)`.
+        assert_eq!(budget_cut(&ops, 1), 5);
+        assert_eq!(budget_cut(&ops, 12), 5);
+        assert_eq!(budget_cut(&ops, 16), 6);
+    }
+
+    #[test]
+    fn uploads_whose_shows_is_not_queued_cut_anywhere() {
+        // Reads landed before their change was issued: no Shows queued yet.
+        let ops = [upload(10, 1), upload(10, 1), upload(10, 2)];
+        assert_eq!(budget_cut(&ops, 10), 1);
+        assert_eq!(budget_cut(&ops, 25), 2);
+        // A first op over the budget still goes.
+        assert_eq!(budget_cut(&ops, 5), 1);
+    }
+
+    #[test]
+    fn a_later_shows_of_the_same_texture_does_not_hold_the_cut() {
+        // A compaction's copy shows its texture for two handles.
+        let ops = [upload(16, 9), shows(9), shows(9), upload(16, 4), shows(4)];
+        assert_eq!(budget_cut(&ops, 16), 2);
+        assert_eq!(budget_cut(&ops, 31), 3);
+    }
+}
+
+#[cfg(test)]
 mod kept_limit_tests {
-    use super::{AtomicU64, CompactionMode, Mips, Mutex, Relaxed, compaction_mode, compaction_pressure, kept_limit, try_trim};
+    use super::{
+        AtomicU64, CompactionMode, Mips, Mutex, Relaxed, TIGHT_TRIM_RESERVE_MOST, compaction_mode, compaction_pressure,
+        kept_limit, trim_reserve_for, try_trim,
+    };
     use crate::cardmem::{Figures, compaction_threshold_for};
 
     #[test]
@@ -4019,6 +4232,18 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn a_tight_budget_asks_less_free_space_of_the_kept_mips() {
+        // An 8 GB card's reserve (a sixteenth of 7.1 GB) is capped on a tight budget.
+        let budget = 71 * (1 << 30) / 10;
+        let reserve = Figures { budget, system: budget, used: 0 }.reserve();
+        assert!(reserve > TIGHT_TRIM_RESERVE_MOST);
+        assert_eq!(trim_reserve_for(reserve, true), TIGHT_TRIM_RESERVE_MOST);
+        assert_eq!(trim_reserve_for(reserve, false), reserve);
+        // A reserve already under the cap is kept.
+        assert_eq!(trim_reserve_for(128 << 20, true), 128 << 20);
     }
 }
 

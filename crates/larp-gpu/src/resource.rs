@@ -2464,6 +2464,22 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+                // A committed render target, depth buffer or unordered-access
+                // texture: kept in the card's memory ahead of the streamed
+                // textures' heaps (`crate::texheap`, LOW) when an 8 GB card is
+                // short, as the alias pool's heap is (`crate::poolheap`). Only
+                // here, on a committed texture: one placed in a heap (the alias
+                // pool's) takes its heap's priority, and the call is not made
+                // on it. Best effort: a refusal changes nothing.
+                if d.flags & (TARGET | DEPTH | UNORDERED) != 0
+                    && let Ok(pageable) = windows::core::Interface::cast::<ID3D12Pageable>(&t)
+                {
+                    let objects = [Some(pageable)];
+                    let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+                    // SAFETY: a single live committed texture and its priority,
+                    // the counts matching.
+                    let _ = unsafe { device.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);

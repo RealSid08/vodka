@@ -79,8 +79,52 @@ const BUFFER_HUDLESS: u32 = 2;
 const BUFFER_DISTORTION: u32 = 50;
 
 /// `ResourceLifecycle::eOnlyValidNow`: Streamline copies the resource on
-/// the list it is tagged with.
+/// the list it is tagged with (a clone of its own, of the resource's size,
+/// for each of depth, motion vectors and the HUD-less colour: its log's
+/// `cloneResource ... nv.sl.common.clone.tagVolatile.*`, and a copy a frame).
 const ONLY_VALID_NOW: u32 = 0;
+/// `ResourceLifecycle::eValidUntilPresent`: Streamline keeps no copy and
+/// reads the resource itself at the frame's present, so the resource is
+/// neither written, reused nor released from its tag until DLSS-G has read
+/// it there. What [`crate::dlssfg`] tags are textures of its own that it
+/// keeps so ([`tags_valid_until_present`]).
+const VALID_UNTIL_PRESENT: u32 = 1;
+
+/// The lifecycle the frame's inputs are tagged with, for
+/// `LARP_SL_TAG_VOLATILE` as given: valid until the present by default,
+/// Streamline's own copies (`eOnlyValidNow`, as before) with `1` (or
+/// `true`, `on`, `yes`).
+fn lifecycle_for(volatile: Option<&str>) -> u32 {
+    match volatile.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1" | "true" | "on" | "yes") => ONLY_VALID_NOW,
+        _ => VALID_UNTIL_PRESENT,
+    }
+}
+
+/// [`lifecycle_for`] `LARP_SL_TAG_VOLATILE` as it was at the first tag, said
+/// once.
+fn tag_lifecycle() -> u32 {
+    static LIFECYCLE: OnceLock<u32> = OnceLock::new();
+    *LIFECYCLE.get_or_init(|| {
+        let lifecycle = lifecycle_for(std::env::var("LARP_SL_TAG_VOLATILE").ok().as_deref());
+        if lifecycle == VALID_UNTIL_PRESENT {
+            tracing::info!(
+                "Streamline: DLSS-G's inputs are tagged valid until the present (no copies of Streamline's own; \
+                 LARP_SL_TAG_VOLATILE=1 for its copies, as before)"
+            );
+        } else {
+            tracing::info!("Streamline: DLSS-G's inputs are tagged valid only now (LARP_SL_TAG_VOLATILE: Streamline copies each)");
+        }
+        lifecycle
+    })
+}
+
+/// Whether what [`tag`] is given must stay as it is until DLSS-G has read it
+/// at the frame's present (the default), not only until the list it is
+/// tagged on has run (`LARP_SL_TAG_VOLATILE=1`).
+pub(crate) fn tags_valid_until_present() -> bool {
+    tag_lifecycle() == VALID_UNTIL_PRESENT
+}
 
 /// `DLSSGFlags::eRetainResourcesWhenOff`.
 const RETAIN_RESOURCES_WHEN_OFF: u32 = 1 << 3;
@@ -339,17 +383,82 @@ pub fn active() -> bool {
 }
 
 /// Swap-chain buffer count when Streamline owns the swap chain.
-/// Defaults to 2 (proven to engage RTX 50 flip metering); `LARP_SL_BUFFERS`
-/// overrides within `2..=8` for diagnostics.
+/// Defaults to 2 (proven to engage RTX 50 flip metering), or 3 with the MFG
+/// Unlocker loaded ([`mfg_unlocker_loaded`]) or the INT8 DLSS-G package in
+/// the process ([`dlssg_sm86_loaded`]): either means RTX 20/30/40, which
+/// have no hardware flip metering, so Streamline's software pacing needs a
+/// buffer more to keep the generated frames from stalling on a held one;
+/// `LARP_SL_BUFFERS` overrides within `2..=8` for diagnostics.
 pub(crate) fn buffers() -> u32 {
     static BUFFERS: OnceLock<u32> = OnceLock::new();
     *BUFFERS.get_or_init(|| {
-        std::env::var("LARP_SL_BUFFERS")
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok())
-            .map(|n| n.clamp(2, 8))
-            .unwrap_or(2)
+        let (mfg_unlocker, dlssg_sm86) = (mfg_unlocker_loaded(), dlssg_sm86_loaded());
+        let count = buffers_for(std::env::var("LARP_SL_BUFFERS").ok().as_deref(), mfg_unlocker || dlssg_sm86);
+        tracing::info!(count, mfg_unlocker, dlssg_sm86, "Streamline: swap-chain buffers");
+        count
     })
+}
+
+/// [`buffers`] for `LARP_SL_BUFFERS` as given and whether generated frames
+/// are paced in software (the MFG Unlocker or the INT8 DLSS-G package is
+/// loaded).
+fn buffers_for(asked: Option<&str>, software_paced: bool) -> u32 {
+    asked
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|n| n.clamp(2, 8))
+        .unwrap_or(if software_paced { 3 } else { 2 })
+}
+
+/// The path of the loaded module `name`, if one of that name is loaded.
+fn loaded_module(name: &str) -> Option<std::path::PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
+    let name = wide(std::ffi::OsStr::new(name));
+    // SAFETY: a terminated name; no reference is taken.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    if module.is_null() {
+        return None;
+    }
+    let mut path = vec![0u16; 32_768];
+    // SAFETY: a module's handle and a buffer of the length given.
+    let length = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } as usize;
+    path.truncate(length);
+    Some(std::ffi::OsString::from_wide(&path).into())
+}
+
+/// Whether `module`, a loaded library's path, lies outside the Windows
+/// folder `windows` (any case, either slash, with or without the `\\?\`
+/// prefix). False where either is not known.
+fn outside_windows(module: &std::path::Path, windows: &std::path::Path) -> bool {
+    let lower = |p: &std::path::Path| {
+        let p = p.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+        match p.strip_prefix("\\\\?\\") {
+            Some(rest) => rest.to_owned(),
+            None => p,
+        }
+    };
+    let (module, windows) = (lower(module), lower(windows));
+    let windows = windows.trim_end_matches('\\');
+    !module.is_empty()
+        && !windows.is_empty()
+        && !module.strip_prefix(windows).is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// Whether the INT8 DLSS-G package (`dlssg_sm86`, RTX 20/30) is in the
+/// process: its DLL as [`load_dlss_int8`] loads it for `LARP_DLSS_INT8`
+/// (`dlssg_sm86.dll`), or as the package installs itself beside a program, a
+/// `winmm.dll` that is not Windows' own. (Windows' `winmm.dll` is in nearly
+/// every process, this one included: only one from outside the Windows
+/// folder counts. With the Windows folder unknown, none does.)
+fn dlssg_sm86_loaded() -> bool {
+    if loaded_module("dlssg_sm86.dll").is_some() {
+        return true;
+    }
+    let windows = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir")).filter(|w| !w.is_empty());
+    match (loaded_module("winmm.dll"), windows) {
+        (Some(module), Some(windows)) => outside_windows(&module, std::path::Path::new(&windows)),
+        _ => false,
+    }
 }
 
 fn api() -> Option<&'static Api> {
@@ -865,12 +974,20 @@ fn said(call: &'static str, result: i32) {
 
 /// Reflex's mode through Streamline: 0 off, 1 low latency, 2 with boost.
 /// False if Streamline refused it.
+#[allow(dead_code)]
 pub(crate) fn reflex_mode(mode: u32) -> bool {
+    reflex_mode_limited(mode, 0)
+}
+
+/// [`reflex_mode`] with Reflex's own frame limiter at `frame_limit_us`
+/// microseconds a frame (0: none): Reflex's sleep before each game tick
+/// then paces the title's frames (`crate::reflex`).
+pub(crate) fn reflex_mode_limited(mode: u32, frame_limit_us: u32) -> bool {
     let Some(api) = api() else { return false };
     let options = ReflexOptions {
         base: Base::new(Guid(0xf03af81a, 0x6d0b, 0x4902, [0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34]), 1),
         mode,
-        frame_limit_us: 0,
+        frame_limit_us,
         use_markers_to_optimize: true,
         virtual_key: 0,
         id_thread: 0,
@@ -922,11 +1039,16 @@ pub(crate) struct Tag<'a> {
 }
 
 /// Tags frame `frame`'s depth, motion vectors and (if there is one) its
-/// HUD-less picture on `list`, which runs before its present: Streamline
-/// copies each there.
+/// HUD-less picture (and, with Frame Warp, its distortion field) on `list`,
+/// which runs before its present. By default they are tagged valid until
+/// that present: Streamline copies none and DLSS-G reads the textures
+/// themselves there, in the states given, so the caller keeps each as it is
+/// until then ([`tags_valid_until_present`]). With `LARP_SL_TAG_VOLATILE=1`
+/// Streamline copies each on `list`, as before.
 pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vectors: Tag, hudless: Option<Tag>, distortion: Option<Tag>) -> bool {
     let Some(api) = api() else { return false };
     let Some(token) = token(api, frame) else { return false };
+    let lifecycle = tag_lifecycle();
     let resource = |t: &Tag| {
         // SAFETY: a live texture of ours.
         let desc = unsafe { t.texture.GetDesc() };
@@ -959,7 +1081,7 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
         base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
         resource: std::ptr::null_mut(),
         kind: 0,
-        lifecycle: ONLY_VALID_NOW,
+        lifecycle,
         extent: Extent::default(),
     });
     let mut count = 0usize;
@@ -968,14 +1090,16 @@ pub(crate) fn tag(frame: u64, list: &ID3D12GraphicsCommandList, depth: Tag, vect
             base: Base::new(Guid(0x4c6a5aad, 0xb445, 0x496c, [0x87, 0xff, 0x1a, 0xf3, 0x84, 0x5b, 0xe6, 0x53]), 1),
             resource: r,
             kind: *kind,
-            lifecycle: ONLY_VALID_NOW,
+            lifecycle,
             extent: *extent,
         };
         count += 1;
     }
     let viewport = viewport();
-    // SAFETY: tags of the SDK's layout over stack resources alive for the call;
-    // an open list of ours.
+    // SAFETY: tags of the SDK's layout over stack resources alive for the call
+    // (Streamline keeps what they say, not the structures); an open list of
+    // ours, which Streamline records its copies on where the tags are valid
+    // only now and leaves alone where they are valid until the present.
     let result = unsafe { (api.set_tag_for_frame)(token, &viewport, tags.as_ptr(), count as u32, list.as_raw()) };
     said("slSetTagForFrame", result);
     result == 0
@@ -1251,6 +1375,55 @@ mod tests {
     fn dlss_int8_ini_enables_the_package_frame_generation_when_asked() {
         let ini = dlss_int8_ini("Auto-INT8", "Mixed", true);
         assert!(ini.contains("[General]\nEnabled=1\n"), "{ini}");
+    }
+
+    #[test]
+    fn swap_chain_buffers_default_to_three_with_the_mfg_unlocker() {
+        use super::buffers_for;
+        assert_eq!(buffers_for(None, false), 2);
+        assert_eq!(buffers_for(None, true), 3);
+        // LARP_SL_BUFFERS wins, clamped.
+        assert_eq!(buffers_for(Some(" 2 "), true), 2);
+        assert_eq!(buffers_for(Some("4"), false), 4);
+        assert_eq!(buffers_for(Some("1"), true), 2);
+        assert_eq!(buffers_for(Some("99"), false), 8);
+        // Unparsable: the default.
+        assert_eq!(buffers_for(Some("many"), true), 3);
+        assert_eq!(buffers_for(Some(""), false), 2);
+    }
+
+    /// The INT8 DLSS-G package as a `winmm.dll` beside the program counts
+    /// (three buffers by default); Windows' own `winmm.dll`, which nearly
+    /// every process has loaded, does not.
+    #[test]
+    fn only_a_winmm_from_outside_the_windows_folder_is_the_int8_package() {
+        use super::outside_windows;
+        use std::path::Path;
+        let outside = |module: &str, windows: &str| outside_windows(Path::new(module), Path::new(windows));
+        assert!(!outside(r"C:\Windows\System32\winmm.dll", r"C:\Windows"));
+        assert!(!outside(r"C:\WINDOWS\SYSTEM32\WINMM.dll", r"c:\windows\"));
+        assert!(!outside(r"C:\Windows\SysWOW64\winmm.dll", "C:/Windows"));
+        assert!(!outside(r"\\?\C:\Windows\System32\winmm.dll", r"C:\Windows"));
+        assert!(outside(r"D:\Games\vodka\winmm.dll", r"C:\Windows"));
+        assert!(outside(r"C:\WindowsApps\vodka\winmm.dll", r"C:\Windows"));
+        assert!(outside(r"C:\winmm.dll", r"C:\Windows"));
+        // Not known: not counted.
+        assert!(!outside("", r"C:\Windows"));
+        assert!(!outside(r"D:\Games\vodka\winmm.dll", ""));
+    }
+
+    #[test]
+    fn dlss_g_inputs_are_tagged_valid_until_present_unless_asked_volatile() {
+        use super::{ONLY_VALID_NOW, VALID_UNTIL_PRESENT, lifecycle_for};
+        // `sl::ResourceLifecycle` (sl_core_types.h).
+        assert_eq!((ONLY_VALID_NOW, VALID_UNTIL_PRESENT), (0, 1));
+        assert_eq!(lifecycle_for(None), VALID_UNTIL_PRESENT);
+        for unset in ["", "0", "off", "false", "no", "2", "volatile"] {
+            assert_eq!(lifecycle_for(Some(unset)), VALID_UNTIL_PRESENT, "{unset:?}");
+        }
+        for volatile in ["1", " 1 ", "true", "ON", "Yes"] {
+            assert_eq!(lifecycle_for(Some(volatile)), ONLY_VALID_NOW, "{volatile:?}");
+        }
     }
 
     #[test]

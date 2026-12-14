@@ -1492,9 +1492,32 @@ fn release_idle(slot: &Mutex<FeatureSlot>) -> bool {
 /// to free SR when RR runs). Prevents synchronous NGX feature re-creation
 /// freezes on cutscenes and black fades that briefly drop back from RR to SR
 /// (credit: Xmarc / @recompdev).
+///
+/// On a tight-budget card (`crate::cardmem::tight_budget`, under 10 GiB) the
+/// default is off: a resident SR feature next to RR (and DLSS-G) pushes an
+/// 8 GB card past its budget into WDDM demotion. `LARP_DLSS_KEEP_SR=1` keeps
+/// it there anyway.
 fn keep_sr_with_rr() -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| crate::enabled_by_default("LARP_DLSS_KEEP_SR"))
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| keep_sr_asked(std::env::var("LARP_DLSS_KEEP_SR").ok().as_deref()));
+    keep_sr_default(asked, crate::cardmem::tight_budget())
+}
+
+/// `LARP_DLSS_KEEP_SR` as given: `Some(false)` for `0`/`off`, `Some(true)`
+/// for any other value (as `crate::enabled_by_default` reads it), `None`
+/// when unset or empty.
+fn keep_sr_asked(value: Option<&str>) -> Option<bool> {
+    let value = value?.trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(!(value == "0" || value.eq_ignore_ascii_case("off")))
+    }
+}
+
+/// Whether SR is kept beside RR: as asked, else off on a tight budget.
+fn keep_sr_default(asked: Option<bool>, tight_budget: bool) -> bool {
+    asked.unwrap_or(!tight_budget)
 }
 
 // Tequila 94e3ef8: RR can first succeed well after dispatch one. Prepare
@@ -2349,6 +2372,24 @@ mod tests {
         assert!(!super::prewarm_room(11 << 30, 10 << 30));
         assert!(!super::prewarm_room(11 << 30, 12 << 30));
         assert!(super::prewarm_room(11 << 30, 9 << 30));
+    }
+
+    #[test]
+    fn keep_sr_defaults_off_on_a_tight_budget_unless_asked() {
+        use super::{keep_sr_asked, keep_sr_default};
+        assert_eq!(keep_sr_asked(None), None);
+        assert_eq!(keep_sr_asked(Some(" 0 ")), Some(false));
+        assert_eq!(keep_sr_asked(Some("OFF")), Some(false));
+        assert_eq!(keep_sr_asked(Some("1")), Some(true));
+        assert_eq!(keep_sr_asked(Some("On")), Some(true));
+        assert_eq!(keep_sr_asked(Some("yes")), Some(true));
+        assert_eq!(keep_sr_asked(Some("  ")), None);
+        // Unset: on with room, off on an 8 GB card.
+        assert!(keep_sr_default(None, false));
+        assert!(!keep_sr_default(None, true));
+        // Explicit choices win either way.
+        assert!(keep_sr_default(Some(true), true));
+        assert!(!keep_sr_default(Some(false), false));
     }
 
     #[test]

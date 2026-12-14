@@ -1745,8 +1745,109 @@ static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
-    if us > 0 && hitch_threshold_us() != 0 {
+    if us > 0 && (hitch_threshold_us() != 0 || frametime_csv_on()) {
         HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+/// `LARP_FRAMETIME_CSV=<path>`: one row per presented frame, written for
+/// benchmark runs. The rows go through a 64 KiB buffer that is flushed
+/// every [`FRAMETIME_CSV_FLUSH_FRAMES`] frames and at exit, so a process
+/// killed once a benchmark ends keeps all but its last couple of seconds.
+struct FrametimeCsv {
+    out: std::io::BufWriter<std::fs::File>,
+    /// When the file was opened: `wall_ms` counts from here.
+    start: std::time::Instant,
+    frames: u64,
+    /// Set once a write failed: no more rows are tried.
+    failed: bool,
+}
+
+const FRAMETIME_CSV_HEADER: &str =
+    "frame,wall_ms,dt_ms,prep_ms,pre_prep_ms,gpu_wait_ms,pso_wait_ms,present_ms,dlssfg_ms,draws\n";
+const FRAMETIME_CSV_FLUSH_FRAMES: u64 = 120;
+static FRAMETIME_CSV: Mutex<Option<FrametimeCsv>> = Mutex::new(None);
+
+/// Whether `LARP_FRAMETIME_CSV` names a file that could be opened (it is
+/// opened, and its header written, on the first call).
+fn frametime_csv_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let Some(path) = std::env::var_os("LARP_FRAMETIME_CSV").filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let file = match std::fs::File::create(&path) {
+            Ok(file) => file,
+            Err(e) => {
+                tracing::warn!(path = %std::path::Path::new(&path).display(), error = %e, "LARP_FRAMETIME_CSV: cannot create the file");
+                return false;
+            }
+        };
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
+        if let Err(e) = std::io::Write::write_all(&mut out, FRAMETIME_CSV_HEADER.as_bytes()) {
+            tracing::warn!(error = %e, "LARP_FRAMETIME_CSV: cannot write the header");
+            return false;
+        }
+        let csv = FrametimeCsv { out, start: std::time::Instant::now(), frames: 0, failed: false };
+        *FRAMETIME_CSV.lock().unwrap_or_else(|e| e.into_inner()) = Some(csv);
+        unsafe extern "C" {
+            fn atexit(f: extern "C" fn()) -> i32;
+        }
+        // SAFETY: registers a plain function with the CRT's exit table.
+        unsafe {
+            atexit(frametime_csv_at_exit);
+        }
+        tracing::info!(path = %std::path::Path::new(&path).display(), "LARP_FRAMETIME_CSV: writing frame times");
+        true
+    })
+}
+
+/// Flushes the frame-time file at exit. `try_lock`: a thread ended by the
+/// process's exit may hold the lock, and waiting for it would hang the exit.
+extern "C" fn frametime_csv_at_exit() {
+    if let Ok(mut csv) = FRAMETIME_CSV.try_lock()
+        && let Some(csv) = csv.as_mut()
+    {
+        let _ = std::io::Write::flush(&mut csv.out);
+    }
+}
+
+/// Writes the row of a presented frame: `dt_us` since the present before
+/// (0 for the first), `h_us` the frame's [`HITCH_US`] breakdown.
+fn frametime_csv_row(now: std::time::Instant, dt_us: u32, h_us: &[u64; 10], draws: u64) {
+    use std::io::Write;
+    let mut guard = FRAMETIME_CSV.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(csv) = guard.as_mut() else { return };
+    if csv.failed {
+        return;
+    }
+    csv.frames += 1;
+    let ms = |us: u64| us as f64 / 1e3;
+    let wall_ms = now.saturating_duration_since(csv.start).as_secs_f64() * 1e3;
+    let row = writeln!(
+        csv.out,
+        "{},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{:.3},{}",
+        csv.frames,
+        wall_ms,
+        ms(u64::from(dt_us)),
+        ms(h_us[HITCH_PREP]),
+        ms(h_us[HITCH_PRE_PREP]),
+        ms(h_us[HITCH_GPU_WAIT]),
+        ms(h_us[HITCH_PSO_WAIT]),
+        ms(h_us[HITCH_PRESENT]),
+        ms(h_us[HITCH_DLSSFG]),
+        draws,
+    );
+    let flushed = if csv.frames % FRAMETIME_CSV_FLUSH_FRAMES == 0 { csv.out.flush() } else { Ok(()) };
+    if let Err(e) = row.and(flushed) {
+        csv.failed = true;
+        tracing::warn!(error = %e, frames = csv.frames, "LARP_FRAMETIME_CSV: write failed; no more rows");
+    }
+}
+
+impl Drop for FrametimeCsv {
+    fn drop(&mut self) {
+        let _ = std::io::Write::flush(&mut self.out);
     }
 }
 
@@ -15235,16 +15336,23 @@ impl Meter {
             let at = |sorted: &[u32], share: f64| {
                 f64::from(sorted[((sorted.len() - 1) as f64 * share).round() as usize]) / 1e3
             };
+            // `times` is sorted: the count above a bound is what follows
+            // the last time at or below it.
+            let over = |ms: u32| times.len() - times.partition_point(|&t| t <= ms * 1000);
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; \
-                 total interval {} us",
+                 {:.1}, 99.9th {:.1}, longest {:.1}; over 33 ms {}, over 50 ms {}, over 100 ms {}; change from one to \
+                 the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; total interval {} us",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
                 at(&times, 0.95),
                 at(&times, 0.99),
+                at(&times, 0.999),
                 at(&times, 1.0),
+                over(33),
+                over(50),
+                over(100),
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
@@ -15272,7 +15380,12 @@ impl Meter {
         } else {
             [[0; 2]; 2]
         };
-        if let Some(before) = self.presented.replace(now) {
+        let before = self.presented.replace(now);
+        if frametime_csv_on() {
+            let dt_us = before.map_or(0, |before| (now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            frametime_csv_row(now, dt_us, &h_us, frame_draws);
+        }
+        if let Some(before) = before {
             let dt_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(dt_us);
             if thresh > 0 && u64::from(dt_us) >= thresh && !crate::pipeline::startup_active() {

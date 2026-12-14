@@ -20,11 +20,25 @@
 //!
 //! Timing: `auto` and `auto-soft` read the active render/display ratio at the
 //! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
-//! populate the ratio). Samplers created before the first upscaler reset or
-//! dispatch receive offset `0.0` until recreated; static samplers in root
-//! signatures are not touched. One INFO line logs the mode; once, after 30 s
-//! or 256 samplers, a second logs the histogram of incoming title biases and
-//! changed/kept counts, after which the enabled path is lock-free.
+//! populate the ratio; `dlss::reset_hooked` / `dlss::render_pools_ready`
+//! seed it from the selected DLSS scale before the title's first frame
+//! reset, since the first samplers can precede the first dispatch).
+//! Samplers created before any of those receive offset `0.0` until
+//! recreated. One INFO line logs the mode; once, after 30 s or 256 samplers,
+//! a second logs the histogram of incoming title biases and changed/kept
+//! counts, after which the enabled path is lock-free.
+//!
+//! Static samplers in root signatures (`crate::pipeline::samplers::upgrade`)
+//! take [`current_offset`]: the offset of the first moment it is asked
+//! (when `crate::pipeline::samplers::prime` runs, right after the device is
+//! made), frozen for the run, since their places and blob names must not
+//! change within it. Only a negative offset is given them, and as a floor,
+//! not a sum: a title bias already below it stays.
+//!
+//! This is the one place the layer adds a bias: the console decoder
+//! ([`crate::sampler::console`]) hands the title's own on, so none stacks.
+//! `LARP_ANISO` ([`crate::sampler::anisotropic`]) is applied here too, to
+//! the same two kinds of sampler and whatever this switch says.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
@@ -114,6 +128,29 @@ pub(crate) fn offset(mode: Mode, ratio: Option<f32>) -> f32 {
     } else {
         0.0
     }
+}
+
+/// The offset the static samplers take this run (`None`: off, or an offset
+/// of 0): [`offset`] of the mode at the first call and the ratio then,
+/// frozen, so every root signature of the run agrees with the samplers
+/// `crate::pipeline::samplers::prime` made. Always finite.
+pub(crate) fn current_offset() -> Option<f32> {
+    static FROZEN: OnceLock<Option<f32>> = OnceLock::new();
+    *FROZEN.get_or_init(|| {
+        let mode = mode();
+        if mode == Mode::Off {
+            return None;
+        }
+        let ratio = render_ratio();
+        let v = offset(mode, ratio);
+        tracing::info!(
+            "{SWITCH}: static samplers take {v:+.3} for this run ({}; render/display {}), negative offsets only, \
+             never past a title bias already lower",
+            describe(mode),
+            ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"))
+        );
+        (v != 0.0).then_some(v)
+    })
 }
 
 /// What became of one sampler.
@@ -210,9 +247,12 @@ pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     adjust(crate::sampler::console(words))
 }
 
-/// The sampler the title made, with the switch's offset on its bias. Off (the
-/// default): `desc` as it came, at the cost of one `OnceLock` read.
+/// The sampler the title made, with the switch's offset on its bias (and
+/// `LARP_ANISO`'s floor on its anisotropy, a switch of its own:
+/// [`crate::sampler::anisotropic`]). Both off (the default): `desc` as it
+/// came, at the cost of two `OnceLock` reads.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    let desc = crate::sampler::anisotropic(desc);
     let mode = mode();
     if mode == Mode::Off {
         return desc;

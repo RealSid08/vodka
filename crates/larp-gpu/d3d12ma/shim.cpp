@@ -256,6 +256,13 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = made->sizes[i];
+        // The streamed textures' heaps (every pool but the targets', 1) are the first the system
+        // may move to PC memory when the card is short (8 GB cards): a texture of them missing
+        // a frame costs a mip, a render target or depth buffer moved out costs the frame.
+        // D3D12MA sets it on each heap of the pool as it makes it (`ID3D12Device1::
+        // SetResidencyPriority` on the `ID3D12Heap`), never on the placed textures. The targets'
+        // pool is left at 0: no priority set, the system's default.
+        pool.ResidencyPriority = i == 1 ? D3D12_RESIDENCY_PRIORITY(0) : D3D12_RESIDENCY_PRIORITY_LOW;
         hr = made->allocator->CreatePool(&pool, &made->pools[i]);
     }
     if (FAILED(hr)) {

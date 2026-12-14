@@ -1129,8 +1129,13 @@ impl HostPipeline {
                     });
                 }
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            // `LARP_ANISO` / `LARP_ANISO_TRILINEAR` / `LARP_MIP_BIAS` on the
+            // static samplers (an identity when all are off), before their
+            // places are named and before the root signature is serialized,
+            // so both see the same samplers `super::samplers::prime` made.
+            let static_samplers: Vec<_> = t.static_samplers.iter().copied().map(super::samplers::upgrade).collect();
+            places.extend(super::samplers::places(&host.device, &static_samplers));
+            for (n, s) in static_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
